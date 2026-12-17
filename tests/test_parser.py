@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import zipfile
 
 from docx import Document
 import pymupdf
 import pytest
 
 from ingest.parser import (
+    SUPPORTED_EXTENSIONS,
     compute_sha256,
     derive_doc_id,
     infer_category,
@@ -39,6 +41,81 @@ def _create_sample_pdf(path: Path) -> None:
     page.insert_text((72, 100), "Boil water for 1 minute at sea level or 3 minutes above 6,500 ft.")
     pdf.save(str(path))
     pdf.close()
+
+
+def _create_sample_epub(path: Path) -> None:
+    container_xml = """<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"""
+
+    content_opf = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Off-Grid Reference</dc:title>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="cover" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="ch_b" href="text/ch_b.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch_2" href="text/chapter%202.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch_2_notes" href="text/chapter%202.xhtml#notes" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="nav"/>
+    <itemref idref="ch_b"/>
+    <itemref idref="ch_2"/>
+    <itemref idref="ch_2_notes"/>
+  </spine>
+</package>"""
+
+    nav_xhtml = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Table of Contents</title></head>
+  <body>
+    <nav>
+      <h1>Navigation Only</h1>
+      <ol><li><a href="text/ch_b.xhtml">Chapter B</a></li></ol>
+    </nav>
+  </body>
+</html>"""
+
+    ch_b_xhtml = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head>
+    <title>Ignored Head Title</title>
+    <style>body { color: red; }</style>
+    <script>alert('xss');</script>
+  </head>
+  <body>
+    <h1>Chapter B: Solar Sizing</h1>
+    <p>Size battery banks for 3 days of autonomy.</p>
+  </body>
+</html>"""
+
+    ch_2_xhtml = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Second Chapter Head Title</title></head>
+  <body>
+    <h2>Water Storage</h2>
+    <table>
+      <tr><th>Use</th><th>Gallons</th></tr>
+      <tr><td>Drinking</td><td>14</td></tr>
+    </table>
+    <p id="notes">UniqueStorageMarker: rotate stored water every 6 months.</p>
+  </body>
+</html>"""
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("META-INF/container.xml", container_xml)
+        zf.writestr("OEBPS/content.opf", content_opf)
+        zf.writestr("OEBPS/nav.xhtml", nav_xhtml)
+        zf.writestr("OEBPS/cover.jpg", b"\xff\xd8\xff\xe0")
+        zf.writestr("OEBPS/text/ch_b.xhtml", ch_b_xhtml)
+        zf.writestr("OEBPS/text/chapter 2.xhtml", ch_2_xhtml)
 
 
 def test_sha256_and_doc_id_are_deterministic(tmp_path: Path) -> None:
@@ -156,3 +233,57 @@ def test_normalize_document_writes_frontmatter_and_stays_in_sources_dir(
     assert "category: medical" in content
     assert re.search(r'ingested_at: "?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"?', content)
     assert "## Trauma" in content
+
+
+def test_parse_epub_respects_spine_order_and_deduplicates_fragments(tmp_path: Path) -> None:
+    assert ".epub" in SUPPORTED_EXTENSIONS
+
+    epub_file = tmp_path / "manual.epub"
+    _create_sample_epub(epub_file)
+    epub_md = parse_to_markdown(epub_file)
+
+    assert "# Chapter B: Solar Sizing" in epub_md
+    assert "## Water Storage" in epub_md
+    assert "| Use | Gallons |" in epub_md
+    assert "| Drinking | 14 |" in epub_md
+    assert epub_md.index("Chapter B: Solar Sizing") < epub_md.index("Water Storage")
+    assert epub_md.count("UniqueStorageMarker") == 1
+    assert "Ignored Head Title" not in epub_md
+    assert "Second Chapter Head Title" not in epub_md
+    assert "Navigation Only" not in epub_md
+    assert "alert('xss')" not in epub_md
+    assert "color: red" not in epub_md
+    assert "xml version" not in epub_md
+
+
+def test_parse_epub_rejects_corrupt_or_missing_container(tmp_path: Path) -> None:
+    corrupt_epub = tmp_path / "corrupt.epub"
+    corrupt_epub.write_bytes(b"not a zip archive")
+    with pytest.raises(ValueError, match="Invalid EPUB archive"):
+        parse_to_markdown(corrupt_epub)
+
+    missing_container = tmp_path / "missing_container.epub"
+    with zipfile.ZipFile(missing_container, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+    with pytest.raises(ValueError, match="META-INF/container.xml"):
+        parse_to_markdown(missing_container)
+
+
+def test_normalize_epub_document_writes_frontmatter(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    sources = tmp_path / "data" / "sources"
+    (inbox / "energy").mkdir(parents=True)
+
+    src = inbox / "energy" / "solar handbook.epub"
+    _create_sample_epub(src)
+
+    result = normalize_document(src, inbox, sources)
+
+    assert result.category == "energy"
+    assert result.source_file == "solar handbook.epub"
+    assert result.normalized_path.parent == sources.resolve()
+    assert result.normalized_path.name == f"{result.doc_id}_solar_handbook.md"
+    content = result.normalized_path.read_text(encoding="utf-8")
+    assert content.startswith("---\n")
+    assert "category: energy" in content
+    assert "# Chapter B: Solar Sizing" in content

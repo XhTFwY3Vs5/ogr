@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 import sqlite3
+import zipfile
 
 import pytest
 
@@ -18,6 +19,7 @@ from ingest.fts_index import (
 from ingest.parser import normalize_document
 from ingest.run_ingest import run_ingest
 from ogr.config import Settings
+from ogr.fts import search_fts
 
 
 def _make_settings(tmp_path: Path) -> Settings:
@@ -216,3 +218,51 @@ def test_run_ingest_batch_fault_isolation(
     assert summary.failed == 1
     assert any("corrupt.pdf" in rec.message for rec in caplog.records)
     assert len(list(settings.sources_dir.glob("*.md"))) == 1
+
+
+def test_run_ingest_indexes_epub_and_isolates_corrupt_epub(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = _make_settings(tmp_path)
+    (settings.inbox_dir / "medical").mkdir(parents=True)
+
+    valid_epub = settings.inbox_dir / "medical" / "field_manual.epub"
+    with zipfile.ZipFile(valid_epub, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            "<rootfiles>"
+            '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+            "</rootfiles></container>",
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            "<manifest>"
+            '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+            "</manifest>"
+            '<spine><itemref idref="ch1"/></spine>'
+            "</package>",
+        )
+        zf.writestr(
+            "OEBPS/ch1.xhtml",
+            "<html><body><h2>Hydration</h2><p>Mix 6 teaspoons sugar and 0.5 teaspoon salt.</p></body></html>",
+        )
+
+    bad_epub = settings.inbox_dir / "medical" / "broken.epub"
+    bad_epub.write_bytes(b"not an epub zip")
+
+    with caplog.at_level(logging.ERROR):
+        summary = run_ingest(settings, include_rag=False)
+
+    assert summary.ingested == 1
+    assert summary.failed == 1
+    assert any("broken.epub" in rec.message for rec in caplog.records)
+
+    hits = search_fts(settings.fts_db_path, "teaspoons")
+    assert len(hits) == 1
+    assert hits[0].source_file == "field_manual.epub"
+    assert hits[0].category == "medical"

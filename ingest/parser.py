@@ -6,9 +6,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
+import posixpath
 import re
+import urllib.parse
+import warnings
+import xml.etree.ElementTree as ET
+import zipfile
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, ProcessingInstruction, XMLParsedAsHTMLWarning
 from docx import Document
 from docx.oxml.ns import qn
 from docx.table import Table
@@ -17,7 +22,7 @@ from markdownify import markdownify
 import pymupdf4llm
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
-    {".txt", ".md", ".pdf", ".html", ".htm", ".docx"}
+    {".txt", ".md", ".pdf", ".html", ".htm", ".docx", ".epub"}
 )
 
 _CHUNK_READ_BYTES = 65536
@@ -94,19 +99,34 @@ def _parse_pdf(file_path: Path) -> str:
     return markdown.replace("\r\n", "\n").strip()
 
 
+def _html_to_markdown(raw_html: str | bytes, *, prefer_body: bool = False) -> str:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        soup = BeautifulSoup(raw_html, "html.parser")
+
+    for pi in soup.find_all(string=lambda text: isinstance(text, ProcessingInstruction)):
+        pi.extract()
+
+    tags_to_remove = ["script", "style", "noscript"]
+    if prefer_body:
+        tags_to_remove.append("head")
+    for tag in soup(tags_to_remove):
+        tag.decompose()
+
+    target = (soup.body or soup) if prefer_body else soup
+    converted = markdownify(str(target), heading_style="ATX")
+    normalized = converted.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = re.sub(r"\n{3,}", "\n\n", normalized)
+    return cleaned.strip()
+
+
 def _parse_html(file_path: Path) -> str:
     try:
         raw_html = file_path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"HTML file is not valid UTF-8: {file_path.name}") from exc
 
-    soup = BeautifulSoup(raw_html, "html.parser")
-    for tag in soup(["script", "style"]):
-        tag.decompose()
-
-    converted = markdownify(str(soup), heading_style="ATX")
-    cleaned = re.sub(r"\n{3,}", "\n\n", converted.replace("\r\n", "\n"))
-    return cleaned.strip()
+    return _html_to_markdown(raw_html)
 
 
 def _docx_heading_prefix(style_name: str) -> str:
@@ -167,6 +187,139 @@ def _parse_docx(file_path: Path) -> str:
     return "\n\n".join(blocks).strip()
 
 
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _resolve_zip_member(
+    raw_path: str,
+    member_names: set[str],
+    member_names_lower: dict[str, str],
+    base_dir: str = "",
+) -> str | None:
+    path_part = raw_path.split("#", 1)[0].split("?", 1)[0]
+    decoded = urllib.parse.unquote(path_part).replace("\\", "/").strip()
+    if not decoded or decoded.startswith("/"):
+        return None
+
+    joined = posixpath.join(base_dir, decoded) if base_dir else decoded
+    normalized = posixpath.normpath(joined)
+    if normalized in {"", ".", ".."} or normalized.startswith("../") or normalized.startswith("/"):
+        return None
+
+    if normalized in member_names:
+        return normalized
+    return member_names_lower.get(normalized.lower())
+
+
+def _is_epub_html_item(media_type: str, href: str) -> bool:
+    lowered_type = media_type.strip().lower()
+    if lowered_type in {"application/xhtml+xml", "text/html"}:
+        return True
+    if not lowered_type:
+        path_part = href.split("#", 1)[0].split("?", 1)[0].lower()
+        return path_part.endswith((".xhtml", ".html", ".htm"))
+    return False
+
+
+def _parse_epub(file_path: Path) -> str:
+    try:
+        zf_ctx = zipfile.ZipFile(file_path, "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ValueError(f"Invalid EPUB archive: {file_path.name}") from exc
+
+    with zf_ctx as zf:
+        names = zf.namelist()
+        member_names = set(names)
+        member_names_lower = {name.lower(): name for name in names}
+
+        container_member = _resolve_zip_member(
+            "META-INF/container.xml", member_names, member_names_lower
+        )
+        if container_member is None:
+            raise ValueError(f"EPUB missing META-INF/container.xml: {file_path.name}")
+
+        try:
+            container_root = ET.fromstring(zf.read(container_member))
+        except ET.ParseError as exc:
+            raise ValueError(f"Invalid EPUB container.xml: {file_path.name}") from exc
+
+        opf_raw_path: str | None = None
+        for el in container_root.iter():
+            if _xml_local_name(el.tag) != "rootfile":
+                continue
+            full_path = (el.attrib.get("full-path") or "").strip()
+            if not full_path:
+                continue
+            media_type = (el.attrib.get("media-type") or "").strip().lower()
+            if media_type == "application/oebps-package+xml":
+                opf_raw_path = full_path
+                break
+            if opf_raw_path is None:
+                opf_raw_path = full_path
+
+        if opf_raw_path is None:
+            raise ValueError(f"EPUB container.xml missing OPF rootfile: {file_path.name}")
+
+        opf_member = _resolve_zip_member(opf_raw_path, member_names, member_names_lower)
+        if opf_member is None:
+            raise ValueError(f"EPUB OPF package not found: {opf_raw_path}")
+
+        try:
+            opf_root = ET.fromstring(zf.read(opf_member))
+        except ET.ParseError as exc:
+            raise ValueError(f"Invalid EPUB OPF package: {file_path.name}") from exc
+
+        manifest: dict[str, tuple[str, str, str]] = {}
+        for el in opf_root.iter():
+            if _xml_local_name(el.tag) == "item":
+                item_id = el.attrib.get("id")
+                href = el.attrib.get("href", "")
+                media_type = el.attrib.get("media-type", "")
+                properties = el.attrib.get("properties", "")
+                if item_id:
+                    manifest[item_id] = (href, media_type, properties)
+
+        opf_dir = posixpath.dirname(opf_member)
+        seen_members: set[str] = set()
+        primary_members: list[str] = []
+        nav_members: list[str] = []
+
+        for el in opf_root.iter():
+            if _xml_local_name(el.tag) != "itemref":
+                continue
+            idref = el.attrib.get("idref")
+            if not idref or idref not in manifest:
+                continue
+            href, media_type, properties = manifest[idref]
+            if not _is_epub_html_item(media_type, href):
+                continue
+            member = _resolve_zip_member(
+                href, member_names, member_names_lower, base_dir=opf_dir
+            )
+            if member is None or member in seen_members:
+                continue
+            seen_members.add(member)
+            if "nav" in properties.lower().split():
+                nav_members.append(member)
+            else:
+                primary_members.append(member)
+
+        sections = [
+            md
+            for member in primary_members
+            if (md := _html_to_markdown(zf.read(member), prefer_body=True))
+        ]
+        if not sections:
+            sections = [
+                md
+                for member in nav_members
+                if (md := _html_to_markdown(zf.read(member), prefer_body=True))
+            ]
+
+    return "\n\n".join(sections).strip()
+
+
 def parse_to_markdown(file_path: Path) -> str:
     """Convert a supported input file into clean UTF-8 Markdown text."""
     ext = file_path.suffix.lower()
@@ -178,6 +331,8 @@ def parse_to_markdown(file_path: Path) -> str:
         return _parse_html(file_path)
     if ext == ".docx":
         return _parse_docx(file_path)
+    if ext == ".epub":
+        return _parse_epub(file_path)
     raise ValueError(f"Unsupported file extension {ext!r} for {file_path.name}")
 
 

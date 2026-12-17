@@ -15,7 +15,7 @@ Think of it as **two tools in one**:
 
 ```text
   [1. PREPARE (Online or Keyword-Only)]
-  Put PDFs, Word docs, HTML, Markdown, or TXT files into inbox/
+  Put PDFs, Word docs, EPUBs, HTML, Markdown, or TXT files into inbox/
         │
         ▼
   python -m ingest.run_ingest
@@ -118,6 +118,7 @@ Create an `inbox/` folder (if it doesn't exist yet) and drop your reference file
 Supported formats:
 - **PDF** (`.pdf`)
 - **Word** (`.docx`)
+- **EPUB** (`.epub`)
 - **Web pages** (`.html`, `.htm`)
 - **Markdown & plain text** (`.md`, `.txt`)
 
