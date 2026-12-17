@@ -159,6 +159,44 @@ def ask(
 
 
 @app.command()
+def chat(
+    mode: str = typer.Option(
+        "hybrid",
+        "--mode",
+        "-m",
+        help="Initial LightRAG query mode: local, global, hybrid, or naive.",
+    ),
+    with_fts: bool = typer.Option(
+        False,
+        "--with-fts",
+        help="Inject top-3 SQLite FTS5 verbatim matches as reference context on each turn.",
+    ),
+) -> None:
+    """Start an interactive multi-turn off-grid research REPL.
+
+    Supports in-session slash commands: /save <path.md>, /search <terms>,
+    /mode <local|global|hybrid|naive>, /clear, and /exit.
+    """
+    from ogr.chat import run_chat
+    from ogr.rag import InvalidQueryModeError, validate_query_mode
+
+    try:
+        normalized_mode = validate_query_mode(mode)
+    except InvalidQueryModeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+
+    settings = load_settings()
+    exit_code = run_chat(
+        mode=normalized_mode,
+        with_fts=with_fts,
+        settings=settings,
+        console=console,
+    )
+    raise typer.Exit(code=exit_code)
+
+
+@app.command()
 def search(
     query: str = typer.Argument(..., help="Exact keyword query to search in FTS5."),
     limit: int = typer.Option(5, "--limit", "-n", min=1, help="Maximum results to display."),
