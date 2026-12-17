@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sqlite3
 import time
+from typing import Any
 import urllib.error
 import urllib.request
 
@@ -13,14 +14,34 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 import typer
+from typer.core import TyperGroup
 
 from ogr.config import load_settings
 from ogr.fts import search_fts
 
+_TOP_LEVEL_FLAGS: frozenset[str] = frozenset(
+    {"--help", "-h", "--install-completion", "--show-completion"}
+)
+
+
+class DefaultAskGroup(TyperGroup):
+    """Route `ogr "question" [...]` transparently to `ask` while preserving subcommands."""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        if args:
+            first = args[0]
+            commands = set(self.list_commands(ctx))
+            if first not in commands and first not in _TOP_LEVEL_FLAGS:
+                args = ["ask", *args]
+        return super().parse_args(ctx, args)
+
+
 app = typer.Typer(
+    cls=DefaultAskGroup,
     name="ogr",
-    help="Off-Grid RAG CLI: zero-LLM keyword search and local diagnostics.",
+    help='Off-Grid RAG CLI: query with `ogr "question"` (or `ogr ask`), run instant FTS5 search, and inspect local diagnostics.',
     no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 console = Console()
 
@@ -63,6 +84,15 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def _is_lightrag_store_initialized(store_dir: Path) -> bool:
+    if not store_dir.is_dir():
+        return False
+    return any(
+        item.is_file() and not item.name.startswith(".")
+        for item in store_dir.iterdir()
+    )
+
+
 def _check_ollama_reachable(ollama_host: str, timeout: float = 1.5) -> bool:
     url = f"{ollama_host.rstrip('/')}/api/tags"
     try:
@@ -70,6 +100,62 @@ def _check_ollama_reachable(ollama_host: str, timeout: float = 1.5) -> bool:
             return 200 <= getattr(resp, "status", 200) < 400
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return False
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(..., help="Question to synthesize from local LightRAG + Ollama."),
+    mode: str = typer.Option(
+        "hybrid",
+        "--mode",
+        "-m",
+        help="LightRAG query mode: local, global, hybrid, or naive.",
+    ),
+    with_fts: bool = typer.Option(
+        False,
+        "--with-fts",
+        help="Inject top-3 SQLite FTS5 verbatim matches as additional reference context.",
+    ),
+) -> None:
+    """Synthesize an off-grid BLUF answer using LightRAG and local Ollama."""
+    if not question.strip():
+        console.print("[red]Question must not be blank. Provide a question to ask.[/red]")
+        raise typer.Exit(code=1)
+
+    from rich.markdown import Markdown
+
+    from ogr.rag import (
+        InvalidQueryModeError,
+        OllamaConnectionError,
+        RagError,
+        RagStoreNotInitializedError,
+        query_rag,
+        validate_query_mode,
+    )
+
+    try:
+        normalized_mode = validate_query_mode(mode)
+        settings = load_settings()
+        answer = query_rag(
+            question,
+            mode=normalized_mode,
+            with_fts=with_fts,
+            settings=settings,
+        )
+    except (
+        InvalidQueryModeError,
+        RagStoreNotInitializedError,
+        OllamaConnectionError,
+        RagError,
+        ValueError,
+    ) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+    except Exception as exc:
+        console.print(f"[red]Query failed: {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+
+    console.print(Markdown(answer))
 
 
 @app.command()
@@ -136,6 +222,11 @@ def stats() -> None:
     settings = load_settings()
     doc_count, chunk_count = _read_db_counts(settings.fts_db_path)
     fts_size = settings.fts_db_path.stat().st_size if settings.fts_db_path.is_file() else 0
+    lightrag_initialized = _is_lightrag_store_initialized(settings.lightrag_store_dir)
+    lightrag_status = (
+        "[green]initialized[/green]" if lightrag_initialized else "[yellow]not initialized[/yellow]"
+    )
+    lightrag_size = _directory_size_bytes(settings.lightrag_store_dir)
     data_size = _directory_size_bytes(settings.data_dir)
     reachable = _check_ollama_reachable(settings.ollama_host, timeout=1.5)
     reachability_label = (
@@ -150,6 +241,8 @@ def stats() -> None:
     table.add_row("FTS5 chunks", str(chunk_count))
     table.add_row("FTS5 DB path", escape(str(settings.fts_db_path)))
     table.add_row("FTS5 DB size", _format_bytes(fts_size))
+    table.add_row("LightRAG store status", lightrag_status)
+    table.add_row("LightRAG store size", _format_bytes(lightrag_size))
     table.add_row("Data directory size", _format_bytes(data_size))
     table.add_row("EMBED_MODEL", escape(settings.embed_model))
     table.add_row("QUERY_LLM_MODEL", escape(settings.query_llm_model))

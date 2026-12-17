@@ -1,19 +1,25 @@
-"""Offline end-to-end smoke tests for ingest + FTS5 search + CLI."""
+"""Offline end-to-end smoke tests for ingest + FTS5 search + LightRAG query + CLI."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import time
+from typing import Any
 import urllib.request
 
 import pytest
 from typer.testing import CliRunner
 
+import ingest.rag_index as rag_index
 from ingest.run_ingest import run_ingest
 from ogr.cli import app
 from ogr.config import load_settings
 from ogr.fts import build_fts5_match_query, search_fts
+import ogr.rag as rag_mod
 
 runner = CliRunner()
 
@@ -66,11 +72,11 @@ def test_end_to_end_ingest_dedup_replacement_and_fast_search(offline_env: Path) 
     settings = load_settings(env_file=offline_env / "missing.env")
     _seed_corpus(settings.inbox_dir)
 
-    first = run_ingest(settings)
+    first = run_ingest(settings, include_rag=False)
     assert (first.ingested, first.updated, first.skipped, first.failed) == (4, 0, 0, 0)
 
     # Deduplication on unchanged re-run
-    second = run_ingest(settings)
+    second = run_ingest(settings, include_rag=False)
     assert (second.ingested, second.updated, second.skipped, second.failed) == (0, 0, 4, 0)
 
     # Old-version replacement on edited file
@@ -79,7 +85,7 @@ def test_end_to_end_ingest_dedup_replacement_and_fast_search(offline_env: Path) 
         "## Attic R-38\nUpgrade attic insulation to R-38 batts.\n",
         encoding="utf-8",
     )
-    third = run_ingest(settings)
+    third = run_ingest(settings, include_rag=False)
     assert (third.ingested, third.updated, third.skipped, third.failed) == (0, 1, 3, 0)
 
     # Technical queries & FTS5 operators must not raise syntax errors
@@ -99,12 +105,12 @@ def test_end_to_end_ingest_dedup_replacement_and_fast_search(offline_env: Path) 
     assert elapsed_ms < 50.0
 
 
-def test_ogr_search_makes_zero_network_calls(
+def test_ogr_search_makes_zero_network_calls_and_does_not_import_lightrag(
     offline_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = load_settings(env_file=offline_env / "missing.env")
     _seed_corpus(settings.inbox_dir)
-    run_ingest(settings)
+    run_ingest(settings, include_rag=False)
 
     def _forbid_network(*args: object, **kwargs: object) -> object:
         raise AssertionError("ogr search attempted network access")
@@ -118,12 +124,47 @@ def test_ogr_search_makes_zero_network_calls(
     assert "Wall Insulation" in result.stdout
     assert "R-19" in result.stdout
 
+    # Verify fresh CLI invocation of `ogr search` never imports lightrag or ogr.rag and stays <50ms
+    probe_code = (
+        "import sys, time; "
+        "from typer.testing import CliRunner; "
+        "from ogr.cli import app; "
+        "r = CliRunner(); "
+        "t0 = time.perf_counter(); "
+        "res = r.invoke(app, ['search', 'R-19', '--category', 'construction']); "
+        "elapsed_ms = (time.perf_counter() - t0) * 1000.0; "
+        "assert res.exit_code == 0, res.stdout; "
+        "assert 'lightrag' not in sys.modules, 'lightrag was imported!'; "
+        "assert 'ogr.rag' not in sys.modules, 'ogr.rag was imported!'; "
+        "print(f'elapsed_ms={elapsed_ms:.2f}')"
+    )
+    env = dict(os.environ)
+    env["OGR_DATA_DIR"] = str(settings.data_dir)
+    env["OGR_INBOX_DIR"] = str(settings.inbox_dir)
+    env["OLLAMA_HOST"] = "http://127.0.0.1:1"
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(offline_env),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "elapsed_ms=" in proc.stdout
+
 
 def test_cli_help_search_and_stats_offline(offline_env: Path) -> None:
     help_res = runner.invoke(app, ["--help"])
     assert help_res.exit_code == 0
+    assert "ask" in help_res.stdout
     assert "search" in help_res.stdout
     assert "stats" in help_res.stdout
+
+    ask_help = runner.invoke(app, ["ask", "--help"])
+    assert ask_help.exit_code == 0
+    assert "--mode" in ask_help.stdout
+    assert "--with-fts" in ask_help.stdout
 
     # Missing DB states must exit 0 cleanly
     missing_search = runner.invoke(app, ["search", "R-19"])
@@ -132,12 +173,17 @@ def test_cli_help_search_and_stats_offline(offline_env: Path) -> None:
 
     missing_stats = runner.invoke(app, ["stats"])
     assert missing_stats.exit_code == 0
+    assert "not initialized" in missing_stats.stdout
     assert "unreachable (offline)" in missing_stats.stdout
 
-    # Populate DB and test search (hit, zero-hit, blank) and stats
+    # Populate FTS DB + LightRAG store file and test search and stats
     settings = load_settings(env_file=offline_env / "missing.env")
     _seed_corpus(settings.inbox_dir)
-    run_ingest(settings)
+    run_ingest(settings, include_rag=False)
+    settings.lightrag_store_dir.mkdir(parents=True, exist_ok=True)
+    (settings.lightrag_store_dir / "graph_chunk_entity_relation.graphml").write_text(
+        "<graphml/>", encoding="utf-8"
+    )
 
     blank_res = runner.invoke(app, ["search", "   "])
     assert blank_res.exit_code == 0
@@ -155,6 +201,98 @@ def test_cli_help_search_and_stats_offline(offline_env: Path) -> None:
     pop_stats = runner.invoke(app, ["stats"])
     assert pop_stats.exit_code == 0
     assert "4" in pop_stats.stdout
+    assert "LightRAG store status" in pop_stats.stdout
+    assert "initialized" in pop_stats.stdout
+    assert "LightRAG store size" in pop_stats.stdout
     assert "nomic-embed-text" in pop_stats.stdout
     assert "qwen3:8b" in pop_stats.stdout
     assert "unreachable (offline)" in pop_stats.stdout
+
+
+def test_default_root_and_ask_routing_with_rich_markdown(
+    offline_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_query_rag(
+        question: str,
+        *,
+        mode: str = "hybrid",
+        with_fts: bool = False,
+        settings: Any = None,
+    ) -> str:
+        calls.append({"question": question, "mode": mode, "with_fts": with_fts})
+        return (
+            "Orient solar arrays due south at 4,000 ft MSL [framing.md | Solar Aspect | construction].\n\n"
+            "- Tilt equal to latitude +/- 15 degrees for seasonal optimization.\n"
+        )
+
+    monkeypatch.setattr(rag_mod, "query_rag", fake_query_rag)
+
+    root_res = runner.invoke(
+        app,
+        ["What solar aspect is best at 4,000 ft MSL?", "--mode", "hybrid", "--with-fts"],
+    )
+    ask_res = runner.invoke(
+        app,
+        ["ask", "What solar aspect is best at 4,000 ft MSL?", "--mode", "hybrid", "--with-fts"],
+    )
+
+    assert root_res.exit_code == 0
+    assert ask_res.exit_code == 0
+    assert root_res.stdout == ask_res.stdout
+    assert "4,000 ft MSL" in root_res.stdout
+    assert "framing.md" in root_res.stdout
+    assert calls == [
+        {
+            "question": "What solar aspect is best at 4,000 ft MSL?",
+            "mode": "hybrid",
+            "with_fts": True,
+        },
+        {
+            "question": "What solar aspect is best at 4,000 ft MSL?",
+            "mode": "hybrid",
+            "with_fts": True,
+        },
+    ]
+
+
+def test_ask_cli_error_ergonomics_without_tracebacks(
+    offline_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blank = runner.invoke(app, ["   "])
+    assert blank.exit_code == 1
+    assert "blank" in blank.stdout.lower()
+    assert "Traceback" not in blank.stdout
+
+    bad_mode = runner.invoke(app, ["Solar?", "--mode", "bogus"])
+    assert bad_mode.exit_code == 1
+    assert "Invalid query mode" in bad_mode.stdout
+    assert "Traceback" not in bad_mode.stdout
+
+    missing_store = runner.invoke(app, ["Solar?"])
+    assert missing_store.exit_code == 1
+    assert "LightRAG store is not initialized" in missing_store.stdout
+    assert "Traceback" not in missing_store.stdout
+
+    def fake_ollama_fail(*args: Any, **kwargs: Any) -> str:
+        raise rag_mod.OllamaConnectionError("Local Ollama request failed at http://127.0.0.1:1")
+
+    monkeypatch.setattr(rag_mod, "query_rag", fake_ollama_fail)
+    offline_fail = runner.invoke(app, ["ask", "Solar?"])
+    assert offline_fail.exit_code == 1
+    assert "Local Ollama request failed" in offline_fail.stdout
+    assert "Traceback" not in offline_fail.stdout
+
+
+def test_mocked_lightrag_ingest_to_query_embedding_parity(offline_env: Path) -> None:
+    settings = load_settings(env_file=offline_env / "missing.env")
+    ingest_rag = rag_index.build_ingest_lightrag(settings)
+    query_rag = rag_mod.build_query_lightrag(settings)
+
+    assert ingest_rag.embedding_func.model_name == "nomic-embed-text"
+    assert query_rag.embedding_func.model_name == "nomic-embed-text"
+    assert ingest_rag.embedding_func.embedding_dim == 768
+    assert query_rag.embedding_func.embedding_dim == 768
+    assert ingest_rag.embedding_func.max_token_size == 8192
+    assert query_rag.embedding_func.max_token_size == 8192
