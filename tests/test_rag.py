@@ -70,6 +70,7 @@ def test_build_query_llm_func_forwards_ollama_options_and_top_level_keep_alive(
             messages: list[dict[str, Any]],
             options: dict[str, Any],
             keep_alive: str | float | None = None,
+            **extras: Any,
         ) -> SimpleNamespace:
             calls.append(
                 {
@@ -78,6 +79,7 @@ def test_build_query_llm_func_forwards_ollama_options_and_top_level_keep_alive(
                     "messages": messages,
                     "options": options,
                     "keep_alive": keep_alive,
+                    "extras": extras,
                 }
             )
             return SimpleNamespace(message=SimpleNamespace(content="BLUF answer."))
@@ -101,6 +103,44 @@ def test_build_query_llm_func_forwards_ollama_options_and_top_level_keep_alive(
     assert calls[0]["options"] == {"num_ctx": num_ctx, "temperature": temp}
     assert "keep_alive" not in calls[0]["options"]
     assert calls[0]["keep_alive"] == keep_alive
+    if model.startswith("qwen3"):
+        assert calls[0]["extras"] == {"think": False}
+    else:
+        assert calls[0]["extras"] == {}
+
+
+def test_build_query_llm_func_forwards_json_response_format_and_disables_thinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class FakeOllamaAsyncClient:
+        def __init__(self, host: str) -> None:
+            self.host = host
+
+        async def chat(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, Any]],
+            options: dict[str, Any],
+            keep_alive: str | float | None = None,
+            **extras: Any,
+        ) -> SimpleNamespace:
+            calls.append({"messages": messages, "options": options, "extras": extras})
+            return SimpleNamespace(message=SimpleNamespace(content='{"keywords": []}'))
+
+    monkeypatch.setattr(rag_mod.ollama, "AsyncClient", FakeOllamaAsyncClient)
+    settings = _make_settings(tmp_path, query_llm_model="qwen3:8b")
+    llm_func = rag_mod.build_query_llm_func(settings)
+    result = asyncio.run(
+        llm_func("Extract keywords", response_format={"type": "json_object"})
+    )
+
+    assert result == '{"keywords": []}'
+    assert len(calls) == 1
+    assert calls[0]["extras"] == {"format": "json", "think": False}
+    assert calls[0]["options"] == {"num_ctx": 16384, "temperature": 0.1}
 
 
 def test_embedding_parity_between_ingest_and_query(tmp_path: Path) -> None:

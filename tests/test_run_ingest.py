@@ -134,6 +134,57 @@ def test_run_ingest_fts_only_cli_and_flag_make_zero_network_calls(
     assert exit_code == 0
 
 
+def test_run_ingest_retries_failed_lightrag_documents_on_unchanged_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path)
+    (settings.inbox_dir / "field").mkdir(parents=True)
+    (settings.inbox_dir / "field" / "handbook.md").write_text(
+        "## Patrol\nThe PL leads the patrol.", encoding="utf-8"
+    )
+
+    rag_calls: list[list[Path]] = []
+
+    async def fake_ingest_documents(
+        paths: list[Path],
+        *,
+        settings: Settings | None = None,
+        superseded_doc_ids: list[str] | None = None,
+    ) -> RagIngestResult:
+        rag_calls.append(list(paths))
+        return RagIngestResult(ingested=len(paths), failed=0, deleted=0, errors=())
+
+    monkeypatch.setattr(rag_index, "ingest_documents", fake_ingest_documents)
+
+    first = run_ingest_mod.run_ingest(settings)
+    assert first.ingested == 1
+    assert len(rag_calls) == 1
+    normalized_path = rag_calls[0][0]
+    doc_id = normalized_path.stem.split("_", 1)[0]
+
+    # Simulate a LightRAG extraction failure recorded in doc_status
+    settings.lightrag_store_dir.mkdir(parents=True, exist_ok=True)
+    (settings.lightrag_store_dir / "kv_store_doc_status.json").write_text(
+        f'{{"{doc_id}": {{"status": "failed", "metadata": {{}}}}}}',
+        encoding="utf-8",
+    )
+
+    second = run_ingest_mod.run_ingest(settings)
+    assert (second.ingested, second.updated, second.skipped, second.failed) == (0, 0, 1, 0)
+    assert second.rag_ingested == 1
+    assert len(rag_calls) == 2
+    assert rag_calls[1] == [normalized_path]
+
+    # A failed duplicate stub record must not trigger a retry
+    (settings.lightrag_store_dir / "kv_store_doc_status.json").write_text(
+        '{"dup-other": {"status": "failed", "metadata": {"is_duplicate": true}}}',
+        encoding="utf-8",
+    )
+    third = run_ingest_mod.run_ingest(settings)
+    assert third.rag_ingested == 0
+    assert len(rag_calls) == 2
+
+
 def test_run_ingest_cli_help_lists_fts_only() -> None:
     proc = subprocess.run(
         [sys.executable, "-m", "ingest.run_ingest", "--help"],

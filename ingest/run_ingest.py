@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
+import json
 import logging
 from pathlib import Path
 import sys
@@ -37,6 +38,31 @@ class IngestSummary:
     rag_failed: int = 0
     rag_deleted: int = 0
     rag_error: str | None = None
+
+
+def find_failed_rag_source_paths(settings: Settings) -> list[Path]:
+    """Return normalized source files whose LightRAG doc_status entry is failed."""
+    status_path = settings.lightrag_store_dir / "kv_store_doc_status.json"
+    if not status_path.is_file():
+        return []
+    try:
+        records = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(records, dict):
+        return []
+
+    paths: list[Path] = []
+    for doc_id, record in records.items():
+        if not isinstance(record, dict) or record.get("status") != "failed":
+            continue
+        metadata = record.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("is_duplicate"):
+            continue
+        matches = sorted(settings.sources_dir.glob(f"{doc_id}_*.md"))
+        if matches:
+            paths.append(matches[0])
+    return paths
 
 
 def run_ingest(
@@ -131,6 +157,14 @@ def run_ingest(
                         pass
     finally:
         conn.close()
+
+    if include_rag:
+        for retry_path in find_failed_rag_source_paths(cfg):
+            if retry_path not in pending_rag_paths:
+                pending_rag_paths.append(retry_path)
+                logger.info(
+                    "Retrying failed LightRAG document: %s", retry_path.name
+                )
 
     rag_ingested = 0
     rag_failed = 0

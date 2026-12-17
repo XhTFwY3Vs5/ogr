@@ -172,6 +172,25 @@ async def ingest_documents(
             try:
                 content = file_path.read_text(encoding="utf-8")
                 doc_id = extract_doc_id(content, file_path)
+                doc_status = getattr(rag, "doc_status", None)
+                if doc_status is not None:
+                    existing = await doc_status.get_by_id(doc_id)
+                    existing_status = (
+                        existing.get("status")
+                        if isinstance(existing, dict)
+                        else getattr(existing, "status", None)
+                    )
+                    if existing_status == "failed":
+                        deleted = await rag.adelete_by_doc_id(doc_id)
+                        delete_status = getattr(deleted, "status", None)
+                        if delete_status is not None and delete_status != "success":
+                            raise RuntimeError(
+                                f"Could not clear failed LightRAG document {doc_id}: "
+                                f"{getattr(deleted, 'message', delete_status)}"
+                            )
+                        logger.info(
+                            "Cleared failed LightRAG document %s before retry", doc_id
+                        )
                 await rag.ainsert(content, ids=[doc_id])
                 ingested += 1
                 logger.info("LightRAG ingested %s (doc_id=%s)", file_path.name, doc_id)

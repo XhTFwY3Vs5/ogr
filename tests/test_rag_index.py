@@ -141,6 +141,50 @@ def test_build_ingest_llm_func_forwards_openai_compat_config(
     ]
 
 
+def test_ingest_documents_clears_failed_doc_status_before_retry_insert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path)
+    sources_dir = settings.sources_dir
+    sources_dir.mkdir(parents=True, exist_ok=True)
+    doc = sources_dir / "aaaa1111bbbb_solar.md"
+    doc.write_text(
+        "---\nsource_file: solar.md\ndoc_id: aaaa1111bbbb\n---\n\n## Solar\nBody.\n",
+        encoding="utf-8",
+    )
+
+    events: list[tuple[str, Any]] = []
+
+    class FakeDocStatus:
+        async def get_by_id(self, doc_id: str) -> dict[str, Any]:
+            return {"status": "failed"}
+
+    class FakeRag:
+        doc_status = FakeDocStatus()
+
+        async def initialize_storages(self) -> None:
+            return None
+
+        async def finalize_storages(self) -> None:
+            return None
+
+        async def adelete_by_doc_id(self, doc_id: str) -> SimpleNamespace:
+            events.append(("delete", doc_id))
+            return SimpleNamespace(status="success", message="deleted")
+
+        async def ainsert(self, text: str, *, ids: list[str] | None = None) -> None:
+            events.append(("insert", ids))
+
+    monkeypatch.setattr(rag_index, "build_ingest_lightrag", lambda cfg: FakeRag())
+    monkeypatch.setattr(rag_index, "initialize_pipeline_status", None)
+
+    result = asyncio.run(rag_index.ingest_documents([doc], settings=settings))
+
+    assert result.ingested == 1
+    assert result.failed == 0
+    assert events == [("delete", "aaaa1111bbbb"), ("insert", ["aaaa1111bbbb"])]
+
+
 def test_ingest_documents_lifecycle_provenance_superseded_and_fault_isolation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

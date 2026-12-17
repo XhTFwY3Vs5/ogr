@@ -136,6 +136,24 @@ def _format_ollama_error(settings: Settings, exc: Exception) -> str:
     )
 
 
+def _ollama_format_from_response_format(response_format: Any) -> Any:
+    """Translate a JSON-schema response_format into Ollama's native format field."""
+    if isinstance(response_format, dict):
+        fmt_type = response_format.get("type")
+        if fmt_type == "json_object":
+            return "json"
+        if fmt_type == "json_schema":
+            schema = response_format.get("json_schema")
+            if isinstance(schema, dict):
+                return schema.get("schema", schema)
+    return response_format
+
+
+def _disable_thinking_for_model(model: str) -> bool:
+    """Return True for local models that must not spend minutes in thinking mode."""
+    return model.strip().lower().startswith("qwen3")
+
+
 def build_query_llm_func(
     settings: Settings,
 ) -> Callable[..., Coroutine[Any, Any, str]]:
@@ -146,6 +164,7 @@ def build_query_llm_func(
         system_prompt: str | None = None,
         history_messages: list[dict[str, Any]] | None = None,
         keyword_extraction: bool = False,
+        response_format: Any = None,
         **kwargs: Any,
     ) -> str:
         messages: list[dict[str, Any]] = []
@@ -154,6 +173,16 @@ def build_query_llm_func(
         if history_messages:
             messages.extend(history_messages)
         messages.append({"role": "user", "content": prompt})
+
+        chat_extras: dict[str, Any] = {}
+        if response_format is not None:
+            chat_extras["format"] = _ollama_format_from_response_format(
+                response_format
+            )
+        if _disable_thinking_for_model(settings.query_llm_model):
+            # qwen3 models default to long chain-of-thought reasoning, which
+            # makes keyword extraction and answers hang for minutes on CPU.
+            chat_extras["think"] = False
 
         client = ollama.AsyncClient(host=settings.ollama_host)
         try:
@@ -165,6 +194,7 @@ def build_query_llm_func(
                     "temperature": settings.ollama_temp,
                 },
                 keep_alive=settings.ollama_keep_alive,
+                **chat_extras,
             )
             return _extract_chat_content(response)
         except (
