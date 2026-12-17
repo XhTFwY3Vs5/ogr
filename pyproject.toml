@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ogr"
+version = "0.1.0"
+description = "Off-Grid RAG: split-pipeline CLI research and decision-support system"
+readme = "off-grid-rag.md"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12",
+    "rich>=13.7",
+    "python-dotenv>=1.0",
+    "pymupdf4llm>=0.0.17",
+    "beautifulsoup4>=4.12",
+    "markdownify>=0.13",
+    "python-docx>=1.1",
+]
+
+[project.optional-dependencies]
+docling = ["docling>=2.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ogr = "ogr.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["ogr*", "ingest*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
