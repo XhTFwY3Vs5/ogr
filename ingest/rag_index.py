@@ -161,9 +161,10 @@ async def ingest_documents(
             try:
                 await rag.adelete_by_doc_id(old_id)
                 deleted += 1
+                logger.info("LightRAG deleted superseded doc_id %s", old_id)
             except Exception as exc:
                 safe_err = sanitize_error_message(str(exc), cfg.ingest_llm_api_key)
-                msg = f"Failed to delete superseded doc_id {old_id}: {safe_err}"
+                msg = f"Failed to delete superseded doc_id {old_id} (re-run required): {safe_err}"
                 logger.error(msg)
                 errors.append(msg)
 
@@ -173,13 +174,20 @@ async def ingest_documents(
                 doc_id = extract_doc_id(content, file_path)
                 await rag.ainsert(content, ids=[doc_id])
                 ingested += 1
+                logger.info("LightRAG ingested %s (doc_id=%s)", file_path.name, doc_id)
             except Exception as exc:
                 failed += 1
                 safe_err = sanitize_error_message(str(exc), cfg.ingest_llm_api_key)
-                msg = f"Failed to ingest {file_path.name} into LightRAG: {safe_err}"
+                msg = f"Failed to ingest {file_path.name} into LightRAG (re-run required): {safe_err}"
                 logger.error(msg)
                 errors.append(msg)
 
+    logger.info(
+        "LightRAG batch complete: ingested=%d failed=%d deleted=%d",
+        ingested,
+        failed,
+        deleted,
+    )
     return RagIngestResult(
         ingested=ingested,
         failed=failed,
