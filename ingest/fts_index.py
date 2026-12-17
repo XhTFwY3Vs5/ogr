@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import sqlite3
@@ -29,6 +29,7 @@ class IndexResult:
     status: Literal["ingested", "updated", "skipped"]
     removed_paths: list[Path]
     chunk_count: int
+    removed_doc_ids: list[str] = field(default_factory=list)
 
 
 def init_fts_db(db_path: Path) -> sqlite3.Connection:
@@ -181,7 +182,12 @@ def index_document(
 ) -> IndexResult:
     """Index a NormalizedDocument atomically, replacing older versions of (source_file, category)."""
     if is_sha256_ingested(conn, doc.sha256):
-        return IndexResult(status="skipped", removed_paths=[], chunk_count=0)
+        return IndexResult(
+            status="skipped",
+            removed_paths=[],
+            chunk_count=0,
+            removed_doc_ids=[],
+        )
 
     chunks = chunk_markdown(
         doc.full_markdown,
@@ -190,6 +196,7 @@ def index_document(
     )
 
     superseded_paths: list[Path] = []
+    superseded_doc_ids: list[str] = []
     had_prior = False
 
     try:
@@ -207,6 +214,7 @@ def index_document(
             for row in prior_rows:
                 prior_doc_id = row["doc_id"]
                 prior_path_str = row["normalized_path"]
+                superseded_doc_ids.append(str(prior_doc_id))
                 conn.execute(
                     "DELETE FROM chunks_fts WHERE doc_id = ?",
                     (prior_doc_id,),
@@ -267,4 +275,5 @@ def index_document(
         status="updated" if had_prior else "ingested",
         removed_paths=removed_paths,
         chunk_count=len(chunks),
+        removed_doc_ids=superseded_doc_ids,
     )

@@ -97,11 +97,11 @@ def test_deduplication_and_version_replacement_with_category_isolation(
     c_file.write_text("Version 1 R-19 framing.", encoding="utf-8")
     m_file.write_text("Medical triage guide.", encoding="utf-8")
 
-    first = run_ingest(settings)
+    first = run_ingest(settings, include_rag=False)
     assert (first.ingested, first.updated, first.skipped, first.failed) == (2, 0, 0, 0)
 
     # Re-run unchanged -> all skipped
-    second = run_ingest(settings)
+    second = run_ingest(settings, include_rag=False)
     assert (second.ingested, second.updated, second.skipped, second.failed) == (0, 0, 2, 0)
 
     old_sources = list(settings.sources_dir.glob("*_guide.md"))
@@ -109,7 +109,7 @@ def test_deduplication_and_version_replacement_with_category_isolation(
 
     # Update construction/guide.txt; medical/guide.txt must remain untouched
     c_file.write_text("Version 2 R-30 attic insulation.", encoding="utf-8")
-    third = run_ingest(settings)
+    third = run_ingest(settings, include_rag=False)
     assert (third.ingested, third.updated, third.skipped, third.failed) == (0, 1, 1, 0)
 
     new_sources = list(settings.sources_dir.glob("*_guide.md"))
@@ -140,7 +140,7 @@ def test_transactional_rollback_on_db_failure(tmp_path: Path) -> None:
     src = settings.inbox_dir / "construction" / "spec.md"
     src.write_text("## Framing\nOriginal R-19 spec.", encoding="utf-8")
 
-    run_ingest(settings)
+    run_ingest(settings, include_rag=False)
 
     # Update file and normalize, then inject a trigger that aborts INSERT into chunks_fts
     src.write_text("## Framing\nUpdated R-38 spec.", encoding="utf-8")
@@ -174,6 +174,29 @@ def test_transactional_rollback_on_db_failure(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_index_document_returns_removed_doc_ids_on_replacement(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    (settings.inbox_dir / "construction").mkdir(parents=True)
+    src = settings.inbox_dir / "construction" / "spec.md"
+    src.write_text("## Framing\nOriginal R-19 spec.", encoding="utf-8")
+    first_doc = normalize_document(src, settings.inbox_dir, settings.sources_dir)
+
+    src.write_text("## Framing\nUpdated R-38 spec.", encoding="utf-8")
+    second_doc = normalize_document(src, settings.inbox_dir, settings.sources_dir)
+
+    conn = init_fts_db(settings.fts_db_path)
+    try:
+        res1 = index_document(conn, first_doc)
+        assert res1.status == "ingested"
+        assert res1.removed_doc_ids == []
+
+        res2 = index_document(conn, second_doc)
+        assert res2.status == "updated"
+        assert res2.removed_doc_ids == [first_doc.doc_id]
+    finally:
+        conn.close()
+
+
 def test_run_ingest_batch_fault_isolation(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -187,7 +210,7 @@ def test_run_ingest_batch_fault_isolation(
     bad_pdf.write_bytes(b"not a valid pdf header at all")
 
     with caplog.at_level(logging.ERROR):
-        summary = run_ingest(settings)
+        summary = run_ingest(settings, include_rag=False)
 
     assert summary.ingested == 1
     assert summary.failed == 1
