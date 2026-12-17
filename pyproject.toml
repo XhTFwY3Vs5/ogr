@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ogr"
 version = "0.1.0"
 description = "Off-Grid RAG: split-pipeline CLI research and decision-support system"
-readme = "off-grid-rag.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12",
