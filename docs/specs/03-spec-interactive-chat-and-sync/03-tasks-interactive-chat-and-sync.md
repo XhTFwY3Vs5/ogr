@@ -26,7 +26,7 @@
 
 ## Tasks
 
-### [ ] 1.0 Add `prompt-toolkit` Dependency and Bounded Multi-Turn `conversation_history` Forwarding in `ogr/rag.py`
+### [x] 1.0 Add `prompt-toolkit` Dependency and Bounded Multi-Turn `conversation_history` Forwarding in `ogr/rag.py`
 
 #### 1.0 Proof Artifact(s)
 
@@ -36,12 +36,12 @@
 
 #### 1.0 Tasks
 
-- [ ] 1.1 Add `"prompt-toolkit>=3.0"` to `[project].dependencies` in `pyproject.toml`; do not touch `requires-python`, `[project.optional-dependencies]`, or pytest config. Reinstall with `.venv/bin/pip install -e ".[dev]"` and verify `import prompt_toolkit`.
-- [ ] 1.2 Write failing tests in `tests/test_rag.py` (reuse the existing mocked-LightRAG fixtures/patterns that capture the `QueryParam` passed to `rag.aquery`): history forwarding with 2 messages, truncation of 8 turn pairs (16 messages) to the last 12, normalization/rejection of a bad role (e.g., `"system"`) and non-string content, and `None`/`[]` producing a `QueryParam` whose `conversation_history` equals LightRAG's default (empty list) with all other fields unchanged.
-- [ ] 1.3 In `ogr/rag.py`, add `MAX_HISTORY_TURN_PAIRS: int = 6` and a pure helper `normalize_conversation_history(history: Sequence[Mapping[str, str]] | None, max_turn_pairs: int = MAX_HISTORY_TURN_PAIRS) -> list[dict[str, str]]` that returns `[]` for `None`/empty, keeps only `role in {"user", "assistant"}` with `str` content (raise `ValueError` for invalid entries — document the chosen behavior in the docstring and test), and slices to the last `2 * max_turn_pairs` messages.
-- [ ] 1.4 Add keyword-only `conversation_history: Sequence[dict[str, str]] | None = None` to `aquery_rag` and `query_rag`; `query_rag` forwards it to `aquery_rag`; `aquery_rag` builds `QueryParam(mode=..., user_prompt=..., conversation_history=normalized)` only passing the kwarg when non-empty (or always passing `[]`) so stateless calls remain identical. Keep Ollama option forwarding and embedding setup untouched.
-- [ ] 1.5 Run `.venv/bin/pytest tests/test_rag.py tests/test_smoke.py` and confirm all new and pre-existing tests pass (especially strict off-grid isolation and `ask` routing).
-- [ ] 1.6 Save CLI + pytest output to `docs/specs/03-spec-interactive-chat-and-sync/03-proofs/03-task-01-proofs.md` and commit (`feat: add prompt-toolkit and bounded multi-turn conversation history to RAG queries`).
+- [x] 1.1 Add `"prompt-toolkit>=3.0"` to `[project].dependencies` in `pyproject.toml`; do not touch `requires-python`, `[project.optional-dependencies]`, or pytest config. Reinstall with `.venv/bin/pip install -e ".[dev]"` and verify `import prompt_toolkit`.
+- [x] 1.2 Write failing tests in `tests/test_rag.py` (reuse the existing mocked-LightRAG fixtures/patterns that capture the `QueryParam` passed to `rag.aquery`): history forwarding with 2 messages, truncation of 8 turn pairs (16 messages) to the last 12, normalization/rejection of a bad role (e.g., `"system"`) and non-string content, and `None`/`[]` producing a `QueryParam` whose `conversation_history` equals LightRAG's default (empty list) with all other fields unchanged.
+- [x] 1.3 In `ogr/rag.py`, add `MAX_HISTORY_TURN_PAIRS: int = 6` and a pure helper `normalize_conversation_history(history: Sequence[Mapping[str, str]] | None, max_turn_pairs: int = MAX_HISTORY_TURN_PAIRS) -> list[dict[str, str]]` that returns `[]` for `None`/empty, keeps only `role in {"user", "assistant"}` with `str` content (raise `ValueError` for invalid entries — document the chosen behavior in the docstring and test), and slices to the last `2 * max_turn_pairs` messages.
+- [x] 1.4 Add keyword-only `conversation_history: Sequence[dict[str, str]] | None = None` to `aquery_rag` and `query_rag`; `query_rag` forwards it to `aquery_rag`; `aquery_rag` builds `QueryParam(mode=..., user_prompt=..., conversation_history=normalized)` only passing the kwarg when non-empty (or always passing `[]`) so stateless calls remain identical. Keep Ollama option forwarding and embedding setup untouched.
+- [x] 1.5 Run `.venv/bin/pytest tests/test_rag.py tests/test_smoke.py` and confirm all new and pre-existing tests pass (especially strict off-grid isolation and `ask` routing).
+- [x] 1.6 Save CLI + pytest output to `docs/specs/03-spec-interactive-chat-and-sync/03-proofs/03-task-01-proofs.md` and commit (`feat: add prompt-toolkit and bounded multi-turn conversation history to RAG queries`).
 
 ### [ ] 2.0 Build the `ogr chat` REPL Core (Session, History File, Multi-Turn Queries, Interrupt Handling)
 

@@ -241,3 +241,128 @@ def test_ogr_rag_strict_off_grid_isolation() -> None:
     assert "openai" not in source.lower()
     assert "from ingest" not in source
     assert "import ingest" not in source
+
+
+def _make_initialized_store(settings: Settings) -> None:
+    settings.lightrag_store_dir.mkdir(parents=True, exist_ok=True)
+    (settings.lightrag_store_dir / "kv_store_doc_status.json").write_text(
+        "{}", encoding="utf-8"
+    )
+
+
+def test_normalize_conversation_history_validates_copies_and_truncates() -> None:
+    assert rag_mod.MAX_HISTORY_TURN_PAIRS == 6
+    assert rag_mod.normalize_conversation_history(None) == []
+    assert rag_mod.normalize_conversation_history([]) == []
+
+    source_msgs = [
+        {"role": " USER ", "content": "First question"},
+        {"role": "Assistant", "content": "First answer"},
+    ]
+    normalized = rag_mod.normalize_conversation_history(source_msgs)
+    assert normalized == [
+        {"role": "user", "content": "First question"},
+        {"role": "assistant", "content": "First answer"},
+    ]
+    # Defensive copy: mutating normalized output or input does not alias.
+    normalized[0]["content"] = "mutated"
+    assert source_msgs[0]["content"] == "First question"
+
+    # 8 turn pairs (16 messages) -> last 6 turn pairs (12 messages, indices 4..15)
+    long_history = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg-{i}"}
+        for i in range(16)
+    ]
+    bounded = rag_mod.normalize_conversation_history(long_history)
+    assert len(bounded) == 12
+    assert [m["content"] for m in bounded] == [f"msg-{i}" for i in range(4, 16)]
+
+    # Custom max_turn_pairs=0 returns empty list after validation
+    assert rag_mod.normalize_conversation_history(source_msgs, max_turn_pairs=0) == []
+
+    with pytest.raises(ValueError, match="max_turn_pairs"):
+        rag_mod.normalize_conversation_history(source_msgs, max_turn_pairs=-1)
+
+    with pytest.raises(ValueError, match="role"):
+        rag_mod.normalize_conversation_history([{"role": "system", "content": "hi"}])
+
+    with pytest.raises(ValueError, match="content"):
+        rag_mod.normalize_conversation_history([{"role": "user", "content": 123}])  # type: ignore[list-item]
+
+    with pytest.raises(ValueError, match="mapping"):
+        rag_mod.normalize_conversation_history(["not-a-mapping"])  # type: ignore[list-item]
+
+
+def test_query_rag_forwards_bounded_conversation_history_and_preserves_stateless_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path)
+    _make_initialized_store(settings)
+
+    captured_params: list[Any] = []
+
+    class FakeRag:
+        async def initialize_storages(self) -> None:
+            return None
+
+        async def finalize_storages(self) -> None:
+            return None
+
+        async def aquery(self, question: str, *, param: Any) -> str:
+            captured_params.append(param)
+            return "BLUF multi-turn answer."
+
+    monkeypatch.setattr(rag_mod, "build_query_lightrag", lambda cfg: FakeRag())
+    monkeypatch.setattr(rag_mod, "initialize_pipeline_status", None)
+
+    # 1. Stateless None and [] match default QueryParam
+    rag_mod.query_rag("Solar?", mode="hybrid", settings=settings)
+    rag_mod.query_rag("Solar?", mode="hybrid", conversation_history=None, settings=settings)
+    rag_mod.query_rag("Solar?", mode="hybrid", conversation_history=[], settings=settings)
+
+    base_param = rag_mod.QueryParam(mode="hybrid", user_prompt=captured_params[0].user_prompt)
+    for param in captured_params:
+        assert param == base_param
+        assert param.conversation_history == []
+
+    # 2. Two-message forwarding
+    two_msgs = [
+        {"role": "user", "content": "What is R-19?"},
+        {"role": "assistant", "content": "Fiberglass batt insulation."},
+    ]
+    rag_mod.query_rag(
+        "Where is it installed?",
+        mode="hybrid",
+        conversation_history=two_msgs,
+        settings=settings,
+    )
+    assert captured_params[-1].conversation_history == two_msgs
+
+    # 3. 8 turn pairs (16 messages) truncated to most recent 12 messages
+    eight_pairs = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"turn-{i}"}
+        for i in range(16)
+    ]
+    rag_mod.query_rag(
+        "Follow-up?",
+        mode="local",
+        conversation_history=eight_pairs,
+        settings=settings,
+    )
+    forwarded = captured_params[-1].conversation_history
+    assert len(forwarded) == 12
+    assert [m["content"] for m in forwarded] == [f"turn-{i}" for i in range(4, 16)]
+
+    # 4. Invalid role or non-string content raises ValueError before LightRAG query
+    with pytest.raises(ValueError, match="role"):
+        rag_mod.query_rag(
+            "Follow-up?",
+            conversation_history=[{"role": "tool", "content": "x"}],
+            settings=settings,
+        )
+    with pytest.raises(ValueError, match="content"):
+        rag_mod.query_rag(
+            "Follow-up?",
+            conversation_history=[{"role": "user", "content": None}],  # type: ignore[list-item]
+            settings=settings,
+        )

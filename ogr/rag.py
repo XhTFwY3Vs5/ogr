@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -24,6 +24,8 @@ from ogr.prompts import build_query_instructions
 VALID_QUERY_MODES: tuple[str, ...] = ("local", "global", "hybrid", "naive")
 DEFAULT_QUERY_MODE = "hybrid"
 QueryMode = Literal["local", "global", "hybrid", "naive"]
+MAX_HISTORY_TURN_PAIRS: int = 6
+VALID_HISTORY_ROLES: frozenset[str] = frozenset({"user", "assistant"})
 
 
 class RagError(RuntimeError):
@@ -51,6 +53,53 @@ def validate_query_mode(mode: str) -> QueryMode:
             f"Invalid query mode {mode!r}. Supported modes: {supported}."
         )
     return cast(QueryMode, normalized)
+
+
+def normalize_conversation_history(
+    history: Sequence[Mapping[str, Any]] | None,
+    *,
+    max_turn_pairs: int = MAX_HISTORY_TURN_PAIRS,
+) -> list[dict[str, str]]:
+    """Validate, copy, and bound multi-turn conversation history for LightRAG.
+
+    Each entry must be a mapping with ``role`` in ``{"user", "assistant"}``
+    (case-insensitive, stripped) and a ``str`` ``content``; invalid entries raise
+    ``ValueError``. Returns a fresh list truncated to at most ``2 * max_turn_pairs``
+    most-recent messages (or ``[]`` when ``history`` is ``None``/empty or
+    ``max_turn_pairs == 0``).
+    """
+    if max_turn_pairs < 0:
+        raise ValueError("max_turn_pairs must be >= 0.")
+    if not history:
+        return []
+
+    normalized: list[dict[str, str]] = []
+    for idx, entry in enumerate(history):
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"Conversation history entry at index {idx} must be a mapping."
+            )
+        raw_role = entry.get("role")
+        if not isinstance(raw_role, str):
+            raise ValueError(
+                f"Conversation history entry at index {idx} must have a string role."
+            )
+        role = raw_role.strip().lower()
+        if role not in VALID_HISTORY_ROLES:
+            raise ValueError(
+                f"Conversation history entry at index {idx} has invalid role {raw_role!r}; "
+                "expected 'user' or 'assistant'."
+            )
+        content = entry.get("content")
+        if not isinstance(content, str):
+            raise ValueError(
+                f"Conversation history entry at index {idx} must have string content."
+            )
+        normalized.append({"role": role, "content": content})
+
+    if max_turn_pairs == 0:
+        return []
+    return normalized[-(2 * max_turn_pairs) :]
 
 
 def is_lightrag_store_initialized(store_dir: Path) -> bool:
@@ -145,6 +194,7 @@ async def aquery_rag(
     *,
     mode: str = DEFAULT_QUERY_MODE,
     with_fts: bool = False,
+    conversation_history: Sequence[Mapping[str, str]] | None = None,
     settings: Settings | None = None,
 ) -> str:
     """Execute an off-grid LightRAG query against local Ollama and data/lightrag_store/."""
@@ -152,6 +202,7 @@ async def aquery_rag(
         raise ValueError("Question must not be blank.")
 
     normalized_mode = validate_query_mode(mode)
+    normalized_history = normalize_conversation_history(conversation_history)
     cfg = settings if settings is not None else load_settings()
 
     if not is_lightrag_store_initialized(cfg.lightrag_store_dir):
@@ -162,6 +213,15 @@ async def aquery_rag(
 
     fts_hits = search_fts(cfg.fts_db_path, question, limit=3) if with_fts else None
     instructions = build_query_instructions(fts_hits)
+    query_param = (
+        QueryParam(
+            mode=normalized_mode,
+            user_prompt=instructions,
+            conversation_history=normalized_history,
+        )
+        if normalized_history
+        else QueryParam(mode=normalized_mode, user_prompt=instructions)
+    )
 
     rag = build_query_lightrag(cfg)
     await rag.initialize_storages()
@@ -170,7 +230,7 @@ async def aquery_rag(
     try:
         raw_result = await rag.aquery(
             question,
-            param=QueryParam(mode=normalized_mode, user_prompt=instructions),
+            param=query_param,
         )
     except OllamaConnectionError:
         raise
@@ -198,9 +258,16 @@ def query_rag(
     *,
     mode: str = DEFAULT_QUERY_MODE,
     with_fts: bool = False,
+    conversation_history: Sequence[Mapping[str, str]] | None = None,
     settings: Settings | None = None,
 ) -> str:
     """Synchronous wrapper around `aquery_rag` for CLI and script callers."""
     return asyncio.run(
-        aquery_rag(question, mode=mode, with_fts=with_fts, settings=settings)
+        aquery_rag(
+            question,
+            mode=mode,
+            with_fts=with_fts,
+            conversation_history=conversation_history,
+            settings=settings,
+        )
     )
