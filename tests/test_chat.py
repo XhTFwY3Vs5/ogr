@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+import socket
 from typing import Any
+import urllib.request
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.history import FileHistory, InMemoryHistory
@@ -14,9 +16,11 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+from ingest.run_ingest import run_ingest
 import ogr.chat as chat_mod
 from ogr.cli import app
 from ogr.config import Settings, load_settings
+import ogr.fts as fts_mod
 from ogr.rag import OllamaConnectionError, RagError, RagStoreNotInitializedError
 
 runner = CliRunner()
@@ -264,3 +268,193 @@ def test_cli_chat_invalid_mode_exits_nonzero_without_traceback(
     assert res.exit_code == 1
     assert "Invalid query mode" in res.stdout
     assert "Traceback" not in res.stdout
+
+
+def _seed_fts_corpus(settings: Settings) -> None:
+    (settings.inbox_dir / "construction").mkdir(parents=True, exist_ok=True)
+    (settings.inbox_dir / "construction" / "framing.md").write_text(
+        "## Wall Insulation\nUse R-19 fiberglass batts in 2x6 cavities.\n\n"
+        "## Electrical Branch\nRun 12-AWG copper wire on 20A circuits.\n",
+        encoding="utf-8",
+    )
+    run_ingest(settings, include_rag=False)
+
+
+def test_chat_slash_save_exports_markdown_and_handles_errors(
+    offline_env: Settings, tmp_path: Path
+) -> None:
+    recorder = RecordingQueryFn()
+    export_target = tmp_path / "sub" / "t.md"
+    blocker = tmp_path / "regular_file"
+    blocker.write_text("not a dir", encoding="utf-8")
+
+    script = (
+        "First question?\n"
+        "Second question?\n"
+        "/save\n"
+        f"/save {blocker / 'bad.md'}\n"
+        f"/save {export_target}\n"
+        "/save ~/notes/home_copy.md\n"
+        "/exit\n"
+    )
+    exit_code, output, _ = _run_pipe_chat(
+        script,
+        settings=offline_env,
+        mode="hybrid",
+        query_fn=recorder,
+    )
+
+    assert exit_code == 0
+    assert "Usage: /save" in output
+    assert str(export_target.resolve()) in output
+    assert export_target.is_file()
+    home_copy = tmp_path / "notes" / "home_copy.md"
+    assert home_copy.is_file()
+
+    content = export_target.read_text(encoding="utf-8")
+    assert "# ogr chat transcript" in content
+    assert "Exported:" in content
+    assert "Mode: hybrid" in content
+    assert f"Model: {offline_env.query_llm_model}" in content
+    assert "## Q1: First question?" in content
+    assert "Answer #1 for: First question?" in content
+    assert "## Q2: Second question?" in content
+    assert "Answer #2 for: Second question?" in content
+    assert content.index("## Q1:") < content.index("## Q2:")
+    assert SENTINEL_API_KEY not in content
+
+
+def test_chat_slash_search_uses_fts5_zero_llm_and_handles_edge_cases(
+    offline_env: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = RecordingQueryFn()
+    # 1. Missing fts.db + blank /search usage
+    exit_missing, out_missing, _ = _run_pipe_chat(
+        "/search\n/search R-19\n/exit\n",
+        settings=offline_env,
+        query_fn=recorder,
+    )
+    assert exit_missing == 0
+    assert "Usage: /search" in out_missing
+    assert "not found" in out_missing.lower()
+    assert recorder.calls == []
+
+    # 2. Seeded FTS DB + spy on search_fts limit=5
+    _seed_fts_corpus(offline_env)
+    fts_calls: list[dict[str, Any]] = []
+    real_search_fts = fts_mod.search_fts
+
+    def spy_search_fts(
+        db_path: Path,
+        query: str,
+        limit: int = 5,
+        category: str | None = None,
+    ) -> list[fts_mod.SearchResult]:
+        fts_calls.append({"db_path": db_path, "query": query, "limit": limit})
+        return real_search_fts(db_path, query, limit=limit, category=category)
+
+    monkeypatch.setattr(fts_mod, "search_fts", spy_search_fts)
+
+    exit_code, output, _ = _run_pipe_chat(
+        "Turn one?\n/search R-19\n/search nonexistent_xyz\nTurn two?\n/exit\n",
+        settings=offline_env,
+        query_fn=recorder,
+    )
+
+    assert exit_code == 0
+    assert fts_calls[0]["limit"] == 5
+    assert fts_calls[0]["query"] == "R-19"
+    assert "framing.md" in output
+    assert "construction" in output
+    assert "Wall Insulation" in output
+    assert "R-19" in output
+    assert "No FTS5 matches" in output
+
+    # /search must not invoke query_rag or mutate conversation_history
+    assert len(recorder.calls) == 2
+    assert recorder.calls[1]["conversation_history"] == [
+        {"role": "user", "content": "Turn one?"},
+        {"role": "assistant", "content": "Answer #1 for: Turn one?"},
+    ]
+
+
+def test_chat_slash_mode_clear_exit_and_unknown(
+    offline_env: Settings, tmp_path: Path
+) -> None:
+    prompts: list[str] = []
+    clear_export = tmp_path / "after_clear.md"
+    inputs = iter(
+        [
+            "First question?",
+            "/mode",
+            "/mode bogus",
+            "/mode global",
+            "Second question?",
+            "/clear",
+            f"/save {clear_export}",
+            "Third question?",
+            "/foo",
+            "/exit",
+        ]
+    )
+
+    class ScriptedSession:
+        def prompt(self, message: str) -> str:
+            prompts.append(message)
+            return next(inputs)
+
+    recorder = RecordingQueryFn()
+    console = Console(record=True, width=120)
+    exit_code = chat_mod.run_chat(
+        mode="hybrid",
+        with_fts=False,
+        settings=offline_env,
+        session=ScriptedSession(),
+        console=console,
+        query_fn=recorder,
+    )
+    output = console.export_text()
+
+    assert exit_code == 0
+    assert "Active query mode: hybrid" in output
+    assert "local, global, hybrid, naive" in output
+    assert "ogr [global]> " in prompts
+    assert "cleared" in output.lower()
+    assert "Unknown command /foo" in output
+    assert "/save, /search, /mode, /clear, /exit" in output
+    assert "Exiting ogr chat" in output
+
+    assert len(recorder.calls) == 3
+    assert recorder.calls[0]["mode"] == "hybrid"
+    assert recorder.calls[1]["mode"] == "global"
+    assert recorder.calls[2]["mode"] == "global"
+    # /clear wiped history before Turn 3
+    assert recorder.calls[2]["conversation_history"] == []
+    # /save right after /clear wrote no prior turns
+    cleared_md = clear_export.read_text(encoding="utf-8")
+    assert "First question?" not in cleared_md
+    assert "Second question?" not in cleared_md
+
+
+def test_chat_slash_commands_make_zero_network_calls(
+    offline_env: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_fts_corpus(offline_env)
+
+    def _forbid_network(*args: object, **kwargs: object) -> object:
+        raise AssertionError("Slash command attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", _forbid_network)
+    monkeypatch.setattr(socket, "create_connection", _forbid_network)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
+
+    save_path = tmp_path / "x.md"
+    exit_code, output, _ = _run_pipe_chat(
+        f"/search R-19\n/mode local\n/clear\n/save {save_path}\n/exit\n",
+        settings=offline_env,
+        query_fn=RecordingQueryFn(),
+    )
+
+    assert exit_code == 0
+    assert "framing.md" in output
+    assert save_path.is_file()

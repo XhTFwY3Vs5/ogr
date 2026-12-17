@@ -88,6 +88,112 @@ def print_banner(state: ChatState, settings: Settings, console: Console) -> None
     )
 
 
+def export_transcript(
+    raw_path: str,
+    state: ChatState,
+    settings: Settings,
+) -> Path:
+    """Write the current session transcript to a Markdown file and return its resolved path."""
+    target = Path(raw_path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    exported_at = datetime.now(timezone.utc).isoformat()
+    lines: list[str] = [
+        "# ogr chat transcript",
+        "",
+        f"- Exported: {exported_at}",
+        f"- Mode: {state.mode}",
+        f"- Model: {settings.query_llm_model}",
+        "",
+    ]
+    if not state.transcript:
+        lines.append("_No turns recorded in this session._")
+        lines.append("")
+    else:
+        for idx, turn in enumerate(state.transcript, start=1):
+            lines.extend(
+                [
+                    f"## Q{idx}: {turn.question}",
+                    "",
+                    f"_Mode: {turn.mode} | Timestamp: {turn.timestamp}_",
+                    "",
+                    turn.answer,
+                    "",
+                ]
+            )
+    target.write_text("\n".join(lines), encoding="utf-8")
+    return target.resolve()
+
+
+def _handle_save(arg: str, state: ChatState, settings: Settings, console: Console) -> None:
+    if not arg:
+        console.print("[yellow]Usage: /save <path.md>[/yellow]")
+        return
+    try:
+        saved = export_transcript(arg, state, settings)
+    except OSError as exc:
+        console.print(
+            f"[red]Failed to save transcript to {escape(arg)}: {escape(str(exc))}[/red]"
+        )
+        return
+    console.print(f"[green]Saved transcript to {escape(str(saved))}[/green]")
+
+
+def _handle_search(arg: str, settings: Settings, console: Console) -> None:
+    if not arg:
+        console.print("[yellow]Usage: /search <terms>[/yellow]")
+        return
+    if not settings.fts_db_path.is_file():
+        console.print(
+            f"[yellow]FTS5 database not found at {escape(str(settings.fts_db_path))}. "
+            "Run `python -m ingest.run_ingest` first.[/yellow]"
+        )
+        return
+
+    from ogr.fts import search_fts
+
+    results = search_fts(settings.fts_db_path, arg, limit=5)
+    if not results:
+        console.print(
+            f"[yellow]No FTS5 matches found for {escape(repr(arg))}.[/yellow]"
+        )
+        return
+
+    console.print(
+        f"[bold green]Found {len(results)} match(es)[/bold green] "
+        f"for {escape(repr(arg))} (zero-LLM FTS5)"
+    )
+    for idx, item in enumerate(results, start=1):
+        header_label = item.section_header if item.section_header else "(no section)"
+        title = (
+            f"[{idx}] {escape(item.source_file)}  |  "
+            f"category: {escape(item.category)}  |  "
+            f"section: {escape(header_label)}"
+        )
+        console.print(
+            Panel(
+                escape(item.snippet),
+                title=title,
+                title_align="left",
+                border_style="blue",
+            )
+        )
+
+
+def _handle_mode(arg: str, state: ChatState, console: Console) -> None:
+    if not arg:
+        console.print(f"[cyan]Active query mode: {escape(state.mode)}[/cyan]")
+        return
+
+    from ogr.rag import InvalidQueryModeError, validate_query_mode
+
+    try:
+        state.mode = validate_query_mode(arg)
+    except InvalidQueryModeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        return
+    console.print(f"[green]Switched query mode to {escape(state.mode)}.[/green]")
+
+
 def handle_slash_command(
     line: str,
     state: ChatState,
@@ -97,11 +203,28 @@ def handle_slash_command(
     """Dispatch an in-session slash command. Returns True when the REPL should exit."""
     parts = line.strip().split(maxsplit=1)
     cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd == "/save":
+        _handle_save(arg, state, settings, console)
+        return False
+    if cmd == "/search":
+        _handle_search(arg, settings, console)
+        return False
+    if cmd == "/mode":
+        _handle_mode(arg, state, console)
+        return False
+    if cmd == "/clear":
+        state.history.clear()
+        state.transcript.clear()
+        console.print("[green]Conversation history and transcript cleared.[/green]")
+        return False
     if cmd == "/exit":
         console.print("[cyan]Exiting ogr chat.[/cyan]")
         return True
+
     console.print(
-        f"[red]Unknown or unsupported command {escape(cmd)}. "
+        f"[red]Unknown command {escape(cmd)}. "
         f"Supported commands: {', '.join(SUPPORTED_SLASH_COMMANDS)}[/red]"
     )
     return False
