@@ -345,3 +345,7 @@ pytest -v
 ```
 
 For the original architecture and design specification, see [off-grid-rag.md](off-grid-rag.md).
+
+## License
+
+This project is licensed under the GNU General Public License v3.0 — see [LICENSE](LICENSE) for details.
