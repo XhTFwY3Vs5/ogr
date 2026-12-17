@@ -58,7 +58,7 @@ ollama pull qwen3:8b
 ```
 
 - **`nomic-embed-text`** converts text into numeric meanings so `ogr` can find related passages. **Important:** Both the machine that indexes documents and the laptop that searches them must use this exact same embedding model.
-- **`qwen3:8b`** is the local AI model that reads your retrieved notes and writes answers offline. (If your laptop has extra RAM, you can switch this later in `.env` to alternatives like `llama3.1:8b` or `gemma4:12b`.)
+- **`qwen3:8b`** is the local AI model that reads your retrieved notes and writes answers offline. `ogr` automatically disables thinking mode (`think=False`) for `qwen3*` models and translates structured JSON `response_format` requests to Ollama's native `format` option so CPU-only keyword extraction and answers stay fast instead of stalling in long chain-of-thought reasoning. (If your laptop has extra RAM, you can switch this later in `.env` to alternatives like `llama3.1:8b` or `gemma4:12b`.)
 
 ### Step 2: Download & Install `ogr`
 
@@ -154,7 +154,7 @@ Run the ingestion script to normalize your files and build the local databases i
      ```
   The agent reads [AGENTS.md](AGENTS.md), extracts entities and relationships using its own model, and commits them directly into `data/lightrag_store/` via `ingest.agent_ingest`. *(Note: ad-supported harnesses such as Freebuff process workspace files on their servers, so reserve this option for non-sensitive manuals and testing.)*
 
-**Safe to re-run anytime:** `ogr` tracks each file's SHA-256 fingerprint. Unchanged files are skipped automatically, and if you edit a file in `inbox/` and re-run, the old version is cleanly replaced.
+**Safe to re-run anytime:** `ogr` tracks each file's SHA-256 fingerprint. Unchanged files are skipped automatically, and if you edit a file in `inbox/` and re-run, the old version is cleanly replaced. If any LightRAG document failed on an earlier run (marked `"failed"` in `kv_store_doc_status.json`), re-running `python -m ingest.run_ingest` automatically clears its failed status entry and retries it. Per-file successes, skips, warnings, and failed items needing a re-run are also recorded in `data/ingest.log`.
 
 ### Step 6: Verify & Start Researching!
 
@@ -276,6 +276,15 @@ Prints a clean status table showing:
 ogr stats
 ```
 
+**Offline Ingest Audit (`python -m ingest.audit`):** Run a 100% offline, read-only quality and parity check across your normalized Markdown sources, SQLite FTS5 index, and LightRAG stores (including `agent_ingest` state, 768-dim embedding dimensions, graph hygiene, and stratified chunk samples):
+
+```bash
+python -m ingest.audit
+python -m ingest.audit --sample 12 --doc-id <doc_id> --json --output audit.json --fail-on-error
+```
+
+Coding agents can also use the `review-ingest` skill (`.agents/skills/review-ingest/SKILL.md`) to audit corpus quality before running `ogr sync`.
+
 ---
 
 ## Configuration Reference (`.env`)
@@ -306,6 +315,8 @@ Everything `ogr` builds lives inside `data/` (which is excluded from git via `.g
 - `data/sources/` — Clean UTF-8 Markdown copies of your documents with a metadata header (`source_file`, `doc_id`, `ingested_at`, `category`).
 - `data/fts.db` — SQLite FTS5 database tracking ingested file SHA-256 hashes and chunked text (`~1,200` characters per chunk with `~150`-character overlap, split on `##` / `###` headers first).
 - `data/lightrag_store/` — LightRAG's file-based knowledge graph (GraphML), vector index (NanoVectorDB), and key-value JSON stores.
+- `data/ingest.log` — Persistent per-file ingestion log recording successes, skips, warnings, and failed items needing a re-run.
+- `data/agent_ingest/` — Staging files and `state.json` created only when using agent-harness indexing (`ingest.agent_ingest`).
 
 ---
 
@@ -319,6 +330,8 @@ Everything `ogr` builds lives inside `data/` (which is excluded from git via `.g
   Add your real API key to `.env` for full LightRAG ingestion, or run `python -m ingest.run_ingest --fts-only` if you only want local keyword search.
 - **`LightRAG store not initialized`**
   You either ran `--fts-only` or haven't ingested/synced yet. Run `python -m ingest.run_ingest` (with an API key) or pull a pre-built store with `ogr sync`.
+- **Some documents failed during LightRAG ingestion**
+  Check `data/ingest.log` for the per-file error details, then re-run `python -m ingest.run_ingest`—failed LightRAG documents are automatically cleared and retried. You can also run `python -m ingest.audit` offline to verify FTS5 and LightRAG store parity.
 - **AI answers feel slow or laptop RAM is tight**
   In `.env`, set `OLLAMA_KEEP_ALIVE=0` so Ollama frees RAM immediately after each answer, or lower `OLLAMA_NUM_CTX` (for example, `8192`). For instant lookups without waiting on an AI model, use `ogr search`.
 - **`rclone` not found when running `ogr sync`**
@@ -332,9 +345,9 @@ Everything `ogr` builds lives inside `data/` (which is excluded from git via `.g
 ogr/
 ├── .env.example          # Template environment configuration
 ├── pyproject.toml        # Package metadata, dependencies, and `ogr` CLI entrypoint
-├── ingest/               # On-grid ingestion pipeline (parser, FTS5, LightRAG, batch runner)
+├── ingest/               # On-grid ingestion pipeline (parser, FTS5, LightRAG, batch runner, agent ingest, offline audit)
 ├── ogr/                  # Off-grid CLI & query runtime (config, fts, embeddings, rag, prompts, chat, sync, cli)
-├── tests/                # 100% offline pytest suite (72 tests, no live API keys or Ollama required)
+├── tests/                # 100% offline pytest suite (100 tests, no live API keys or Ollama required)
 └── docs/specs/           # Spec-Driven Development (SDD) specs, tasks, proofs, and validations
 ```
 
