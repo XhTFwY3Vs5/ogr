@@ -5,7 +5,7 @@
 ## Commands
 
 - Run tests: `.venv/bin/pytest -q` (100% offline; requires no Ollama, cloud API key, or `rclone`).
-- Run CLI / ingest locally: `.venv/bin/ogr ...`, `.venv/bin/python -m ingest.run_ingest [--fts-only]`, and `.venv/bin/python -m ingest.agent_ingest {next|commit|status}`.
+- Run CLI / ingest locally: `.venv/bin/ogr ...`, `.venv/bin/python -m ingest.run_ingest [--fts-only]`, `.venv/bin/python -m ingest.agent_ingest {next|commit|status}`, and `.venv/bin/python -m ingest.audit [--sample N] [--json]`.
 
 ## Architectural Invariants
 
