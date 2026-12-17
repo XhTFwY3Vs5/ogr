@@ -146,6 +146,14 @@ Run the ingestion script to normalize your files and build the local databases i
   python -m ingest.run_ingest --fts-only
   ```
 
+- **Agent-Harness Indexing** (Free — works in Freebuff, Claude Code, Antigravity, etc. with no cloud API key):
+  1. Make sure Ollama is running locally with `nomic-embed-text`.
+  2. Open your coding agent in this repo and type:
+     ```text
+     ingest inbox
+     ```
+  The agent reads [AGENTS.md](AGENTS.md), extracts entities and relationships using its own model, and commits them directly into `data/lightrag_store/` via `ingest.agent_ingest`. *(Note: ad-supported harnesses such as Freebuff process workspace files on their servers, so reserve this option for non-sensitive manuals and testing.)*
+
 **Safe to re-run anytime:** `ogr` tracks each file's SHA-256 fingerprint. Unchanged files are skipped automatically, and if you edit a file in `inbox/` and re-run, the old version is cleanly replaced.
 
 ### Step 6: Verify & Start Researching!
