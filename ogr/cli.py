@@ -197,6 +197,49 @@ def chat(
 
 
 @app.command()
+def sync(
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview planned sync changes without modifying local files (recommended first).",
+    ),
+    remote: str | None = typer.Option(
+        None,
+        "--remote",
+        help="Override RCLONE_REMOTE source (e.g., remote:ogr-data).",
+    ),
+) -> None:
+    """Pull updated corpus databases from an rclone remote into local OGR_DATA_DIR.
+
+    Run `ogr sync --dry-run` first to preview changes before overwriting local data/.
+    """
+    from ogr.sync import SyncError, describe_exit_code, resolve_remote, run_sync
+
+    settings = load_settings()
+    try:
+        resolved_remote = resolve_remote(remote, settings)
+        mode_note = " [yellow](dry-run preview)[/yellow]" if dry_run else ""
+        console.print(
+            f"[cyan]Syncing {escape(resolved_remote)} -> {escape(str(settings.data_dir))}[/cyan]{mode_note}"
+        )
+        result = run_sync(
+            remote=resolved_remote,
+            data_dir=settings.data_dir,
+            dry_run=dry_run,
+        )
+    except SyncError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+
+    summary = describe_exit_code(result.returncode)
+    if result.returncode == 0:
+        console.print(f"[green]{escape(summary)}[/green]")
+    else:
+        console.print(f"[red]{escape(summary)}[/red]")
+    raise typer.Exit(code=result.returncode)
+
+
+@app.command()
 def search(
     query: str = typer.Argument(..., help="Exact keyword query to search in FTS5."),
     limit: int = typer.Option(5, "--limit", "-n", min=1, help="Maximum results to display."),
