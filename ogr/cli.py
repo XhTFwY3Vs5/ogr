@@ -39,7 +39,11 @@ class DefaultAskGroup(TyperGroup):
 app = typer.Typer(
     cls=DefaultAskGroup,
     name="ogr",
-    help='Off-Grid RAG CLI: query with `ogr "question"` (or `ogr ask`), run instant FTS5 search, and inspect local diagnostics.',
+    help=(
+        'Off-Grid RAG CLI: query with `ogr "question"` (or `ogr ask`), '
+        "start an interactive multi-turn REPL (`ogr chat`), run instant FTS5 search (`ogr search`), "
+        "pull remote stores (`ogr sync --dry-run`), and inspect diagnostics (`ogr stats`)."
+    ),
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )

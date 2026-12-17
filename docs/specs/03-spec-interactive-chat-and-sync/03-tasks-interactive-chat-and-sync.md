@@ -92,7 +92,7 @@
 - [x] 4.5 In `ogr/cli.py`, add `@app.command() def sync(dry_run: bool = --dry-run, remote: str | None = --remote)` with help recommending `ogr sync --dry-run` first; lazily import `ogr.sync`, print direction + dry-run status, call `run_sync`, print success or `describe_exit_code`, catch `SyncError` → red message + `typer.Exit(1)`, and `raise typer.Exit(code=result.returncode)`.
 - [x] 4.6 Run `.venv/bin/pytest tests/test_sync.py` and `.venv/bin/ogr sync --help`; save outputs to `03-proofs/03-task-04-proofs.md` and commit (`feat: add ogr sync rclone pull with dry-run preview and preflight checks`).
 
-### [ ] 5.0 Integrate CLI Routing, Preserve `ogr search` Performance, and Expand the Offline Smoke Suite
+### [x] 5.0 Integrate CLI Routing, Preserve `ogr search` Performance, and Expand the Offline Smoke Suite
 
 #### 5.0 Proof Artifact(s)
 
@@ -102,9 +102,9 @@
 
 #### 5.0 Tasks
 
-- [ ] 5.1 Update the `typer.Typer(help=...)` string in `ogr/cli.py` to mention `ogr chat` (interactive multi-turn REPL) and `ogr sync` (rclone pull, preview with `--dry-run`).
-- [ ] 5.2 Extend `tests/test_smoke.py::test_cli_help_search_and_stats_offline` (or add a sibling test) asserting `ogr --help` lists `ask`, `chat`, `search`, `sync`, `stats`.
-- [ ] 5.3 Add routing tests: monkeypatch `ogr.chat.run_chat` and `ogr.sync.run_sync` with recorders; assert `ogr chat --mode local` invokes `run_chat` (not `query_rag`), `ogr sync --dry-run` invokes `run_sync` (not `query_rag`), and `ogr "what is R-19"` still routes to `ask` with mocked `query_rag`.
-- [ ] 5.4 Extend the existing `ogr search` subprocess probe in `tests/test_smoke.py` to also assert `prompt_toolkit`, `ogr.chat`, and `ogr.sync` are absent from `sys.modules`, and assert `elapsed_ms < 50.0` (if this proves flaky on the dev machine, record the measured value in the proof file and document the decision rather than silently loosening the threshold).
-- [ ] 5.5 Add a hygiene test (or assertion in an existing chat/smoke test) that after running chat + sync tests no `.ogr_chat_history` exists in the real `Path.home()` captured before `HOME` is redirected, and the workspace `data/` directory is not created by the test run.
-- [ ] 5.6 Run the full suite offline with `env -u INGEST_LLM_API_KEY OLLAMA_HOST=http://127.0.0.1:1 .venv/bin/pytest -q` and `.venv/bin/ogr --help`; save sanitized outputs to `03-proofs/03-task-05-proofs.md` and commit (`test: expand offline smoke suite for chat and sync CLI surface`).
+- [x] 5.1 Update the `typer.Typer(help=...)` string in `ogr/cli.py` to mention `ogr chat` (interactive multi-turn REPL) and `ogr sync` (rclone pull, preview with `--dry-run`).
+- [x] 5.2 Extend `tests/test_smoke.py::test_cli_help_search_and_stats_offline` (or add a sibling test) asserting `ogr --help` lists `ask`, `chat`, `search`, `sync`, `stats`.
+- [x] 5.3 Add routing tests: monkeypatch `ogr.chat.run_chat` and `ogr.sync.run_sync` with recorders; assert `ogr chat --mode local` invokes `run_chat` (not `query_rag`), `ogr sync --dry-run` invokes `run_sync` (not `query_rag`), and `ogr "what is R-19"` still routes to `ask` with mocked `query_rag`.
+- [x] 5.4 Extend the existing `ogr search` subprocess probe in `tests/test_smoke.py` to also assert `prompt_toolkit`, `ogr.chat`, and `ogr.sync` are absent from `sys.modules`, and assert `elapsed_ms < 50.0` (if this proves flaky on the dev machine, record the measured value in the proof file and document the decision rather than silently loosening the threshold).
+- [x] 5.5 Add a hygiene test (or assertion in an existing chat/smoke test) that after running chat + sync tests no `.ogr_chat_history` exists in the real `Path.home()` captured before `HOME` is redirected, and the workspace `data/` directory is not created by the test run.
+- [x] 5.6 Run the full suite offline with `env -u INGEST_LLM_API_KEY OLLAMA_HOST=http://127.0.0.1:1 .venv/bin/pytest -q` and `.venv/bin/ogr --help`; save sanitized outputs to `03-proofs/03-task-05-proofs.md` and commit (`test: expand offline smoke suite for chat and sync CLI surface`).

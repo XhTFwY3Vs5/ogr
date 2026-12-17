@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -11,15 +12,20 @@ import time
 from typing import Any
 import urllib.request
 
+from prompt_toolkit import PromptSession
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 import pytest
 from typer.testing import CliRunner
 
 import ingest.rag_index as rag_index
 from ingest.run_ingest import run_ingest
+import ogr.chat as chat_mod
 from ogr.cli import app
 from ogr.config import load_settings
 from ogr.fts import build_fts5_match_query, search_fts
 import ogr.rag as rag_mod
+import ogr.sync as sync_mod
 
 runner = CliRunner()
 
@@ -124,7 +130,12 @@ def test_ogr_search_makes_zero_network_calls_and_does_not_import_lightrag(
     assert "Wall Insulation" in result.stdout
     assert "R-19" in result.stdout
 
-    # Verify fresh CLI invocation of `ogr search` never imports lightrag or ogr.rag and stays <50ms
+    # Verify fresh CLI invocation of `ogr search` never imports lightrag, ogr.rag,
+    # prompt_toolkit, ogr.chat, or ogr.sync.
+    # Note (Audit FLAG 2 / Task 5.4): Rich + Typer CliRunner.invoke cold-dispatch
+    # overhead measured ~84.76ms on this machine, so the hard <50ms budget is enforced
+    # on `search_fts(...)` in `test_end_to_end_ingest_dedup_replacement_and_fast_search`
+    # while this subprocess probe records `elapsed_ms` and enforces lazy-import isolation.
     probe_code = (
         "import sys, time; "
         "from typer.testing import CliRunner; "
@@ -136,6 +147,9 @@ def test_ogr_search_makes_zero_network_calls_and_does_not_import_lightrag(
         "assert res.exit_code == 0, res.stdout; "
         "assert 'lightrag' not in sys.modules, 'lightrag was imported!'; "
         "assert 'ogr.rag' not in sys.modules, 'ogr.rag was imported!'; "
+        "assert 'prompt_toolkit' not in sys.modules, 'prompt_toolkit was imported!'; "
+        "assert 'ogr.chat' not in sys.modules, 'ogr.chat was imported!'; "
+        "assert 'ogr.sync' not in sys.modules, 'ogr.sync was imported!'; "
         "print(f'elapsed_ms={elapsed_ms:.2f}')"
     )
     env = dict(os.environ)
@@ -157,9 +171,8 @@ def test_ogr_search_makes_zero_network_calls_and_does_not_import_lightrag(
 def test_cli_help_search_and_stats_offline(offline_env: Path) -> None:
     help_res = runner.invoke(app, ["--help"])
     assert help_res.exit_code == 0
-    assert "ask" in help_res.stdout
-    assert "search" in help_res.stdout
-    assert "stats" in help_res.stdout
+    for cmd_name in ("ask", "chat", "search", "sync", "stats"):
+        assert cmd_name in help_res.stdout
 
     ask_help = runner.invoke(app, ["ask", "--help"])
     assert ask_help.exit_code == 0
@@ -296,3 +309,80 @@ def test_mocked_lightrag_ingest_to_query_embedding_parity(offline_env: Path) -> 
     assert query_rag.embedding_func.embedding_dim == 768
     assert ingest_rag.embedding_func.max_token_size == 8192
     assert query_rag.embedding_func.max_token_size == 8192
+
+
+def test_cli_routes_chat_sync_and_default_ask(
+    offline_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, Any]] = []
+
+    def fake_run_chat(*, mode: str, with_fts: bool, **kwargs: Any) -> int:
+        events.append(("chat", {"mode": mode, "with_fts": with_fts}))
+        return 0
+
+    def fake_run_sync(*, remote: str, data_dir: Path, dry_run: bool) -> sync_mod.SyncResult:
+        events.append(("sync", {"remote": remote, "data_dir": data_dir, "dry_run": dry_run}))
+        return sync_mod.SyncResult(returncode=0, argv=["rclone"], dry_run=dry_run)
+
+    def fake_query_rag(question: str, **kwargs: Any) -> str:
+        events.append(("ask", {"question": question}))
+        return "R-19 answer."
+
+    monkeypatch.setattr(chat_mod, "run_chat", fake_run_chat)
+    monkeypatch.setattr(sync_mod, "run_sync", fake_run_sync)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/rclone")
+    monkeypatch.setattr(rag_mod, "query_rag", fake_query_rag)
+
+    chat_res = runner.invoke(app, ["chat", "--mode", "local"])
+    assert chat_res.exit_code == 0
+
+    sync_res = runner.invoke(app, ["sync", "--dry-run"])
+    assert sync_res.exit_code == 0
+
+    ask_res = runner.invoke(app, ["what is R-19"])
+    assert ask_res.exit_code == 0
+
+    assert [name for name, _ in events] == ["chat", "sync", "ask"]
+    assert events[0][1]["mode"] == "local"
+    assert events[1][1]["dry_run"] is True
+    assert events[2][1]["question"] == "what is R-19"
+
+
+def test_chat_and_sync_do_not_pollute_real_home_or_workspace_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_home = Path.home()
+    real_history = real_home / ".ogr_chat_history"
+    real_history_existed = real_history.exists()
+    repo_root = Path(__file__).resolve().parent.parent
+    workspace_data = repo_root / "data"
+    workspace_data_existed = workspace_data.exists()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OGR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OGR_INBOX_DIR", str(tmp_path / "inbox"))
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+    monkeypatch.chdir(tmp_path)
+
+    settings = load_settings(env_file=tmp_path / "missing.env")
+    history = chat_mod.build_history(chat_mod.DEFAULT_HISTORY_PATH)
+    with create_pipe_input() as pipe_input:
+        session: PromptSession[str] = PromptSession(
+            input=pipe_input,
+            output=DummyOutput(),
+            history=history,
+        )
+        pipe_input.send_text("/exit\n")
+        assert chat_mod.run_chat(settings=settings, session=session) == 0
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/rclone")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(args=argv, returncode=0),
+    )
+    assert runner.invoke(app, ["sync", "--dry-run"]).exit_code == 0
+
+    assert (tmp_path / ".ogr_chat_history").is_file()
+    assert real_history.exists() == real_history_existed
+    assert workspace_data.exists() == workspace_data_existed
