@@ -21,6 +21,8 @@ from ogr.embeddings import build_local_embedding_func
 from ogr.fts import search_fts
 from ogr.prompts import build_query_instructions
 
+ProgressCallback = Callable[[str], None]
+
 VALID_QUERY_MODES: tuple[str, ...] = ("local", "global", "hybrid", "naive")
 DEFAULT_QUERY_MODE = "hybrid"
 QueryMode = Literal["local", "global", "hybrid", "naive"]
@@ -156,6 +158,7 @@ def _disable_thinking_for_model(model: str) -> bool:
 
 def build_query_llm_func(
     settings: Settings,
+    progress: ProgressCallback | None = None,
 ) -> Callable[..., Coroutine[Any, Any, str]]:
     """Build an async local Ollama chat callback forwarding num_ctx, temperature, and keep_alive."""
 
@@ -167,6 +170,14 @@ def build_query_llm_func(
         response_format: Any = None,
         **kwargs: Any,
     ) -> str:
+        if progress is not None:
+            if keyword_extraction or response_format is not None:
+                progress(f"Extracting search keywords with {settings.query_llm_model}...")
+            else:
+                progress(
+                    f"Generating answer with {settings.query_llm_model} on CPU "
+                    "(this can take a minute)..."
+                )
         messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -209,11 +220,14 @@ def build_query_llm_func(
     return _complete
 
 
-def build_query_lightrag(settings: Settings) -> LightRAG:
+def build_query_lightrag(
+    settings: Settings,
+    progress: ProgressCallback | None = None,
+) -> LightRAG:
     """Construct a local-only LightRAG instance for off-grid querying."""
     return LightRAG(
         working_dir=str(settings.lightrag_store_dir),
-        llm_model_func=build_query_llm_func(settings),
+        llm_model_func=build_query_llm_func(settings, progress=progress),
         llm_model_name=settings.query_llm_model,
         embedding_func=build_local_embedding_func(settings),
     )
@@ -226,6 +240,7 @@ async def aquery_rag(
     with_fts: bool = False,
     conversation_history: Sequence[Mapping[str, str]] | None = None,
     settings: Settings | None = None,
+    progress: ProgressCallback | None = None,
 ) -> str:
     """Execute an off-grid LightRAG query against local Ollama and data/lightrag_store/."""
     if not question.strip():
@@ -241,6 +256,9 @@ async def aquery_rag(
             "Run `python -m ingest.run_ingest` on-grid or sync data/lightrag_store/ first."
         )
 
+    if progress is not None:
+        progress("Loading store and retrieving context...")
+
     fts_hits = search_fts(cfg.fts_db_path, question, limit=3) if with_fts else None
     instructions = build_query_instructions(fts_hits)
     query_param = (
@@ -253,7 +271,11 @@ async def aquery_rag(
         else QueryParam(mode=normalized_mode, user_prompt=instructions)
     )
 
-    rag = build_query_lightrag(cfg)
+    rag = (
+        build_query_lightrag(cfg, progress=progress)
+        if progress is not None
+        else build_query_lightrag(cfg)
+    )
     await rag.initialize_storages()
     if callable(initialize_pipeline_status):
         await initialize_pipeline_status()
@@ -290,6 +312,7 @@ def query_rag(
     with_fts: bool = False,
     conversation_history: Sequence[Mapping[str, str]] | None = None,
     settings: Settings | None = None,
+    progress: ProgressCallback | None = None,
 ) -> str:
     """Synchronous wrapper around `aquery_rag` for CLI and script callers."""
     return asyncio.run(
@@ -299,5 +322,6 @@ def query_rag(
             with_fts=with_fts,
             conversation_history=conversation_history,
             settings=settings,
+            progress=progress,
         )
     )

@@ -233,6 +233,7 @@ def test_default_root_and_ask_routing_with_rich_markdown(
         mode: str = "hybrid",
         with_fts: bool = False,
         settings: Any = None,
+        progress: Any = None,
     ) -> str:
         calls.append({"question": question, "mode": mode, "with_fts": with_fts})
         return (

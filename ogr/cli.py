@@ -137,15 +137,24 @@ def ask(
         validate_query_mode,
     )
 
+    progress_console = Console(stderr=True)
     try:
         normalized_mode = validate_query_mode(mode)
         settings = load_settings()
-        answer = query_rag(
-            question,
-            mode=normalized_mode,
-            with_fts=with_fts,
-            settings=settings,
-        )
+        with progress_console.status(
+            "[cyan]Loading store and retrieving context...[/cyan]", spinner="dots"
+        ) as status:
+
+            def _report_progress(message: str) -> None:
+                status.update(f"[cyan]{escape(message)}[/cyan]")
+
+            answer = query_rag(
+                question,
+                mode=normalized_mode,
+                with_fts=with_fts,
+                settings=settings,
+                progress=_report_progress,
+            )
     except (
         InvalidQueryModeError,
         RagStoreNotInitializedError,

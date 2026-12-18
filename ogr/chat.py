@@ -283,13 +283,17 @@ def run_chat(
             continue
 
         try:
-            answer = active_query_fn(
-                line,
-                mode=state.mode,
-                with_fts=state.with_fts,
-                conversation_history=list(state.history),
-                settings=cfg,
-            )
+            query_kwargs: dict[str, Any] = {
+                "mode": state.mode,
+                "with_fts": state.with_fts,
+                "conversation_history": list(state.history),
+                "settings": cfg,
+            }
+            if query_fn is None:
+                query_kwargs["progress"] = lambda message: out.print(
+                    f"[cyan]{escape(message)}[/cyan]"
+                )
+            answer = active_query_fn(line, **query_kwargs)
         except (
             RagStoreNotInitializedError,
             OllamaConnectionError,
