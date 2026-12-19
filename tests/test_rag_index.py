@@ -154,10 +154,11 @@ def test_ingest_documents_clears_failed_doc_status_before_retry_insert(
     )
 
     events: list[tuple[str, Any]] = []
+    status_store: dict[str, dict[str, Any]] = {"aaaa1111bbbb": {"status": "failed"}}
 
     class FakeDocStatus:
-        async def get_by_id(self, doc_id: str) -> dict[str, Any]:
-            return {"status": "failed"}
+        async def get_by_id(self, doc_id: str) -> dict[str, Any] | None:
+            return status_store.get(doc_id)
 
     class FakeRag:
         doc_status = FakeDocStatus()
@@ -170,10 +171,13 @@ def test_ingest_documents_clears_failed_doc_status_before_retry_insert(
 
         async def adelete_by_doc_id(self, doc_id: str) -> SimpleNamespace:
             events.append(("delete", doc_id))
+            status_store.pop(doc_id, None)
             return SimpleNamespace(status="success", message="deleted")
 
         async def ainsert(self, text: str, *, ids: list[str] | None = None) -> None:
             events.append(("insert", ids))
+            if ids:
+                status_store[ids[0]] = {"status": "processed"}
 
     monkeypatch.setattr(rag_index, "build_ingest_lightrag", lambda cfg: FakeRag())
     monkeypatch.setattr(rag_index, "initialize_pipeline_status", None)
@@ -182,7 +186,66 @@ def test_ingest_documents_clears_failed_doc_status_before_retry_insert(
 
     assert result.ingested == 1
     assert result.failed == 0
+    assert result.deleted == 0
     assert events == [("delete", "aaaa1111bbbb"), ("insert", ["aaaa1111bbbb"])]
+
+
+def test_ingest_documents_detects_silent_failed_doc_status_after_ainsert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path)
+    sources_dir = settings.sources_dir
+    sources_dir.mkdir(parents=True, exist_ok=True)
+    doc = sources_dir / "aaaa1111bbbb_solar.md"
+    doc.write_text(
+        "---\nsource_file: solar.md\ndoc_id: aaaa1111bbbb\n---\n\n## Solar\nBody.\n",
+        encoding="utf-8",
+    )
+
+    status_store: dict[str, dict[str, Any]] = {}
+
+    class FakeDocStatus:
+        async def get_by_id(self, doc_id: str) -> dict[str, Any] | None:
+            return status_store.get(doc_id)
+
+    class FakeRag:
+        doc_status = FakeDocStatus()
+
+        async def initialize_storages(self) -> None:
+            return None
+
+        async def finalize_storages(self) -> None:
+            return None
+
+        async def adelete_by_doc_id(self, doc_id: str) -> SimpleNamespace:
+            status_store.pop(doc_id, None)
+            return SimpleNamespace(status="success", message="deleted")
+
+        async def ainsert(self, text: str, *, ids: list[str] | None = None) -> None:
+            if ids:
+                status_store[ids[0]] = {
+                    "status": "failed",
+                    "error_msg": "Worker execution timeout after 480s Bearer sk-test-secret-12345",
+                }
+
+    monkeypatch.setattr(rag_index, "build_ingest_lightrag", lambda cfg: FakeRag())
+    monkeypatch.setattr(rag_index, "initialize_pipeline_status", None)
+
+    result = asyncio.run(
+        rag_index.ingest_documents(
+            [doc],
+            settings=settings,
+            superseded_doc_ids=["old_doc"],
+        )
+    )
+
+    assert result.ingested == 0
+    assert result.failed == 1
+    assert result.deleted == 1
+    assert len(result.errors) == 1
+    assert "Worker execution timeout after 480s" in result.errors[0]
+    assert "sk-test-secret-12345" not in result.errors[0]
+    assert "[REDACTED]" in result.errors[0]
 
 
 def test_ingest_documents_lifecycle_provenance_superseded_and_fault_isolation(

@@ -139,6 +139,30 @@ async def open_ingest_rag(settings: Settings) -> AsyncIterator[LightRAG]:
         await rag.finalize_storages()
 
 
+def _extract_doc_status(record: Any) -> tuple[str | None, str | None]:
+    """Extract normalized (status, error_msg) from a LightRAG doc_status record."""
+    if record is None:
+        return None, None
+    raw_status = (
+        record.get("status")
+        if isinstance(record, dict)
+        else getattr(record, "status", None)
+    )
+    if raw_status is not None and hasattr(raw_status, "value"):
+        raw_status = raw_status.value
+    status = str(raw_status) if raw_status is not None else None
+
+    raw_error = (
+        record.get("error_msg")
+        if isinstance(record, dict)
+        else getattr(record, "error_msg", None)
+    )
+    error_msg = (
+        raw_error.strip() if isinstance(raw_error, str) and raw_error.strip() else None
+    )
+    return status, error_msg
+
+
 async def ingest_documents(
     paths: list[Path],
     settings: Settings | None = None,
@@ -175,23 +199,27 @@ async def ingest_documents(
                 doc_status = getattr(rag, "doc_status", None)
                 if doc_status is not None:
                     existing = await doc_status.get_by_id(doc_id)
-                    existing_status = (
-                        existing.get("status")
-                        if isinstance(existing, dict)
-                        else getattr(existing, "status", None)
-                    )
+                    existing_status, _ = _extract_doc_status(existing)
                     if existing_status == "failed":
-                        deleted = await rag.adelete_by_doc_id(doc_id)
-                        delete_status = getattr(deleted, "status", None)
+                        delete_result = await rag.adelete_by_doc_id(doc_id)
+                        delete_status = getattr(delete_result, "status", None)
                         if delete_status is not None and delete_status != "success":
                             raise RuntimeError(
                                 f"Could not clear failed LightRAG document {doc_id}: "
-                                f"{getattr(deleted, 'message', delete_status)}"
+                                f"{getattr(delete_result, 'message', delete_status)}"
                             )
                         logger.info(
                             "Cleared failed LightRAG document %s before retry", doc_id
                         )
                 await rag.ainsert(content, ids=[doc_id])
+                if doc_status is not None:
+                    post_record = await doc_status.get_by_id(doc_id)
+                    post_status, post_error = _extract_doc_status(post_record)
+                    if post_status is not None and post_status != "processed":
+                        detail = post_error or f"LightRAG doc_status={post_status!r}"
+                        raise RuntimeError(
+                            f"LightRAG processing ended with status={post_status!r}: {detail}"
+                        )
                 ingested += 1
                 logger.info("LightRAG ingested %s (doc_id=%s)", file_path.name, doc_id)
             except Exception as exc:
