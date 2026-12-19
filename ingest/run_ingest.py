@@ -40,8 +40,11 @@ class IngestSummary:
     rag_error: str | None = None
 
 
+RETRYABLE_RAG_STATUSES: frozenset[str] = frozenset({"failed", "processing"})
+
+
 def find_failed_rag_source_paths(settings: Settings) -> list[Path]:
-    """Return normalized source files whose LightRAG doc_status entry is failed."""
+    """Return normalized source files whose LightRAG doc_status entry is failed or stuck processing."""
     status_path = settings.lightrag_store_dir / "kv_store_doc_status.json"
     if not status_path.is_file():
         return []
@@ -54,7 +57,10 @@ def find_failed_rag_source_paths(settings: Settings) -> list[Path]:
 
     paths: list[Path] = []
     for doc_id, record in records.items():
-        if not isinstance(record, dict) or record.get("status") != "failed":
+        if (
+            not isinstance(record, dict)
+            or record.get("status") not in RETRYABLE_RAG_STATUSES
+        ):
             continue
         metadata = record.get("metadata")
         if isinstance(metadata, dict) and metadata.get("is_duplicate"):
@@ -163,7 +169,7 @@ def run_ingest(
             if retry_path not in pending_rag_paths:
                 pending_rag_paths.append(retry_path)
                 logger.info(
-                    "Retrying failed LightRAG document: %s", retry_path.name
+                    "Retrying incomplete LightRAG document: %s", retry_path.name
                 )
 
     rag_ingested = 0

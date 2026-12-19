@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_LLM_MAX_ASYNC = 2
 DEFAULT_EMBEDDING_MAX_ASYNC = 2
 DEFAULT_MAX_PARALLEL_INSERT = 1
+RETRYABLE_DOC_STATUSES: frozenset[str] = frozenset({"failed", "processing"})
 
 _FRONTMATTER_BLOCK_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 _DOC_ID_LINE_RE = re.compile(r"^doc_id:\s*(.+?)\s*$", re.MULTILINE)
@@ -200,16 +201,18 @@ async def ingest_documents(
                 if doc_status is not None:
                     existing = await doc_status.get_by_id(doc_id)
                     existing_status, _ = _extract_doc_status(existing)
-                    if existing_status == "failed":
+                    if existing_status in RETRYABLE_DOC_STATUSES:
                         delete_result = await rag.adelete_by_doc_id(doc_id)
                         delete_status = getattr(delete_result, "status", None)
                         if delete_status is not None and delete_status != "success":
                             raise RuntimeError(
-                                f"Could not clear failed LightRAG document {doc_id}: "
+                                f"Could not clear {existing_status} LightRAG document {doc_id}: "
                                 f"{getattr(delete_result, 'message', delete_status)}"
                             )
                         logger.info(
-                            "Cleared failed LightRAG document %s before retry", doc_id
+                            "Cleared %s LightRAG document %s before retry",
+                            existing_status,
+                            doc_id,
                         )
                 await rag.ainsert(content, ids=[doc_id])
                 if doc_status is not None:

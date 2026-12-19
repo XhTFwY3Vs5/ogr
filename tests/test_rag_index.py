@@ -141,8 +141,9 @@ def test_build_ingest_llm_func_forwards_openai_compat_config(
     ]
 
 
+@pytest.mark.parametrize("stale_status", ["failed", "processing"])
 def test_ingest_documents_clears_failed_doc_status_before_retry_insert(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_status: str
 ) -> None:
     settings = _make_settings(tmp_path)
     sources_dir = settings.sources_dir
@@ -154,7 +155,7 @@ def test_ingest_documents_clears_failed_doc_status_before_retry_insert(
     )
 
     events: list[tuple[str, Any]] = []
-    status_store: dict[str, dict[str, Any]] = {"aaaa1111bbbb": {"status": "failed"}}
+    status_store: dict[str, dict[str, Any]] = {"aaaa1111bbbb": {"status": stale_status}}
 
     class FakeDocStatus:
         async def get_by_id(self, doc_id: str) -> dict[str, Any] | None:

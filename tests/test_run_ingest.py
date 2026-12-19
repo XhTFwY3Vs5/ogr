@@ -184,6 +184,17 @@ def test_run_ingest_retries_failed_lightrag_documents_on_unchanged_rerun(
     assert third.rag_ingested == 0
     assert len(rag_calls) == 2
 
+    # A stuck "processing" record from an interrupted run should also be retried
+    (settings.lightrag_store_dir / "kv_store_doc_status.json").write_text(
+        f'{{"{doc_id}": {{"status": "processing", "metadata": {{}}}}}}',
+        encoding="utf-8",
+    )
+    fourth = run_ingest_mod.run_ingest(settings)
+    assert (fourth.ingested, fourth.updated, fourth.skipped, fourth.failed) == (0, 0, 1, 0)
+    assert fourth.rag_ingested == 1
+    assert len(rag_calls) == 3
+    assert rag_calls[2] == [normalized_path]
+
 
 def test_run_ingest_cli_help_lists_fts_only() -> None:
     proc = subprocess.run(
